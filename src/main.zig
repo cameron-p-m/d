@@ -1,5 +1,8 @@
 const std = @import("std");
 const rank = @import("rank.zig");
+const stack = @import("stack.zig");
+const squash = @import("squash.zig");
+const sync = @import("sync.zig");
 
 const HOME = "HOME";
 
@@ -12,6 +15,10 @@ const help: []const u8 =
     \\  open pr          open pr on github
     \\  tclone [-name <name>]  create a temp working clone (optional name for branch/dir)
     \\  tclone list        list all temp working dirs (paths)
+    \\  create -am <message>   create a stacked branch and commit all changes
+    \\  squash           squash current branch commits into one and restack children
+    \\  sync             fetch + fast-forward trunk and restack all stack branches
+    \\  continue         resume a sync restack after resolving conflicts
     \\options:
     \\  -v      verbose output
     \\
@@ -32,6 +39,22 @@ const TC_PREFIX = "d-tclone-";
 pub fn main() !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
+
+    const argv = try std.process.argsAlloc(arena.allocator());
+    if (argv.len >= 2) {
+        if (std.mem.eql(u8, argv[1], "create")) {
+            return stack.runCreate(arena.allocator(), argv[2..]);
+        }
+        if (std.mem.eql(u8, argv[1], "squash")) {
+            return squash.run(arena.allocator()) catch std.process.exit(1);
+        }
+        if (std.mem.eql(u8, argv[1], "sync")) {
+            return sync.run(arena.allocator()) catch std.process.exit(1);
+        }
+        if (std.mem.eql(u8, argv[1], "continue")) {
+            return sync.runContinue(arena.allocator()) catch std.process.exit(1);
+        }
+    }
 
     const args = parseArgs(arena.allocator()) catch |e| {
         switch (e) {
@@ -498,4 +521,10 @@ test "buildTcloneDeleteCmd builds rm command relative under tmp" {
     const cmd = try std.mem.join(alloc, "", &[_][]const u8{ "rm -rf ", "'/tmp/d-tclone-foo'" });
     defer alloc.free(cmd);
     try std.testing.expectEqualStrings("rm -rf '/tmp/d-tclone-foo'", cmd);
+}
+
+test {
+    _ = @import("stack.zig");
+    _ = @import("squash.zig");
+    _ = @import("sync.zig");
 }

@@ -1,0 +1,870 @@
+const std = @import("std");
+
+// Allocation note: readState/create/writeState are designed for arena
+// allocators (matching main.zig); intermediate allocations are not freed.
+
+pub const GitResult = struct {
+    stdout: []u8,
+    stderr: []u8,
+    exit_code: u8,
+};
+
+pub fn runGit(allocator: std.mem.Allocator, cwd: ?[]const u8, args: []const []const u8) !GitResult {
+    const argv = try allocator.alloc([]const u8, args.len + 1);
+    defer allocator.free(argv);
+    argv[0] = "git";
+    @memcpy(argv[1..], args);
+
+    var timer = std.time.Timer.start() catch null;
+    const result = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = argv,
+        .cwd = cwd,
+        .max_output_bytes = 10 * 1024 * 1024,
+    });
+    if (std.posix.getenv("D_TIME") != null) {
+        const elapsed_ms = if (timer) |*t| t.read() / std.time.ns_per_ms else 0;
+        var buf = std.ArrayList(u8).init(allocator);
+        defer buf.deinit();
+        for (args) |arg| {
+            buf.appendSlice(arg) catch break;
+            buf.append(' ') catch break;
+        }
+        std.debug.print("[d-time] {d: >6}ms git {s}\n", .{ elapsed_ms, buf.items });
+    }
+    const exit_code: u8 = switch (result.term) {
+        .Exited => |code| code,
+        else => 255,
+    };
+    return .{ .stdout = result.stdout, .stderr = result.stderr, .exit_code = exit_code };
+}
+
+fn runGitChecked(allocator: std.mem.Allocator, cwd: ?[]const u8, args: []const []const u8) !GitResult {
+    const result = try runGit(allocator, cwd, args);
+    if (result.exit_code != 0) {
+        const cmd = std.mem.join(allocator, " ", args) catch args[0];
+        std.debug.print("git {s} failed ({d}): {s}", .{ cmd, result.exit_code, result.stderr });
+        return error.GitCommandFailed;
+    }
+    return result;
+}
+
+/// The repository's default branch, from origin/HEAD (set by clone or
+/// `git remote set-head`). Returns null when it cannot be determined;
+/// callers must not guess in that case.
+pub fn defaultBranch(allocator: std.mem.Allocator, cwd: ?[]const u8) !?[]const u8 {
+    const head_ref = try runGit(allocator, cwd, &.{ "symbolic-ref", "refs/remotes/origin/HEAD" });
+    if (head_ref.exit_code != 0) return null;
+    const ref = std.mem.trimRight(u8, head_ref.stdout, "\n");
+    const idx = std.mem.lastIndexOfScalar(u8, ref, '/') orelse return null;
+    return ref[idx + 1 ..];
+}
+
+pub const Trunk = struct {
+    branch: []const u8,
+    head: []const u8,
+};
+
+pub const PullRequest = struct {
+    number: ?u64 = null,
+    id: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    merged: ?bool = null,
+};
+
+pub const StackBranch = struct {
+    branch: []const u8,
+    base: []const u8,
+    head: ?[]const u8 = null,
+    pullRequest: ?PullRequest = null,
+};
+
+pub const Stack = struct {
+    trunk: Trunk,
+    branches: []StackBranch,
+};
+
+pub const State = struct {
+    schemaVersion: u32,
+    repository: []const u8,
+    stacks: []Stack,
+};
+
+const state_file_name = "gh-stack";
+const lock_file_name = "gh-stack.lock";
+const max_state_bytes = 1024 * 1024;
+
+pub fn parseState(allocator: std.mem.Allocator, bytes: []const u8) !State {
+    // Real gh-stack files carry fields we don't model (pullRequest ids,
+    // per-branch heads, ...). Ignore them here; writeState preserves them.
+    const state = try std.json.parseFromSliceLeaky(State, allocator, bytes, .{ .ignore_unknown_fields = true });
+    if (state.schemaVersion != 1) return error.UnsupportedSchemaVersion;
+    return state;
+}
+
+pub fn readState(allocator: std.mem.Allocator, git_dir: []const u8) !State {
+    const path = try std.fs.path.join(allocator, &.{ git_dir, state_file_name });
+    const bytes = std.fs.cwd().readFileAlloc(allocator, path, max_state_bytes) catch |err| switch (err) {
+        error.FileNotFound => return .{
+            .schemaVersion = 1,
+            .repository = "",
+            .stacks = try allocator.alloc(Stack, 0),
+        },
+        else => return err,
+    };
+    return parseState(allocator, bytes) catch |err| {
+        std.debug.print("error: could not parse {s}: {s}\n", .{ path, @errorName(err) });
+        return err;
+    };
+}
+
+// gh-stack (v0.1.0) leaves its lock file behind even after read-only
+// commands and documents that "the lock times out after 5 seconds", so
+// peers must treat old locks as stale and take them over.
+const lock_stale_after_ns = 5 * std.time.ns_per_s;
+
+const LockStatus = enum { missing, fresh, stale };
+
+fn lockStatus(lock_path: []const u8) !LockStatus {
+    const stat = std.fs.cwd().statFile(lock_path) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        else => return err,
+    };
+    if (std.time.nanoTimestamp() - stat.mtime > lock_stale_after_ns) return .stale;
+    return .fresh;
+}
+
+fn failLocked(lock_path: []const u8) error{StateLocked} {
+    std.debug.print("error: {s} exists; a gh-stack process may be running concurrently\n", .{lock_path});
+    return error.StateLocked;
+}
+
+fn acquireLock(lock_path: []const u8) !void {
+    var took_over_stale = false;
+    while (true) {
+        const lock = std.fs.cwd().createFile(lock_path, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                if (!took_over_stale and try lockStatus(lock_path) == .stale) {
+                    std.fs.cwd().deleteFile(lock_path) catch |del_err| switch (del_err) {
+                        error.FileNotFound => {},
+                        else => return del_err,
+                    };
+                    took_over_stale = true;
+                    continue;
+                }
+                return failLocked(lock_path);
+            },
+            else => return err,
+        };
+        lock.close();
+        return;
+    }
+}
+
+fn releaseLock(lock_path: []const u8) void {
+    std.fs.cwd().deleteFile(lock_path) catch |err| {
+        std.debug.print("warning: failed to remove lock file {s}: {s}\n", .{ lock_path, @errorName(err) });
+    };
+}
+
+/// Fail-fast pre-check of the gh-stack lock, without taking it.
+/// Returns error.StateLocked only if a fresh (< 5 seconds old) lock
+/// exists. A stale lock is deleted per the gh-stack timeout convention
+/// and the check succeeds; a missing lock succeeds.
+pub fn checkLock(allocator: std.mem.Allocator, git_dir: []const u8) !void {
+    const lock_path = try std.fs.path.join(allocator, &.{ git_dir, lock_file_name });
+    switch (try lockStatus(lock_path)) {
+        .missing => {},
+        .fresh => return failLocked(lock_path),
+        .stale => std.fs.cwd().deleteFile(lock_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        },
+    }
+}
+
+// The state file is shared with native gh-stack, whose schema is richer
+// than our State structs (pullRequest objects, per-branch heads, unknown
+// future fields). To avoid destroying those, writeState re-reads the file
+// as a dynamic JSON value, applies only the changes we own (trunk heads,
+// branch bases, appended branches/stacks), and writes that back.
+pub fn writeState(allocator: std.mem.Allocator, git_dir: []const u8, state: State) !void {
+    const lock_path = try std.fs.path.join(allocator, &.{ git_dir, lock_file_name });
+    try acquireLock(lock_path);
+    defer releaseLock(lock_path);
+
+    const path = try std.fs.path.join(allocator, &.{ git_dir, state_file_name });
+    const existing: ?[]const u8 = std.fs.cwd().readFileAlloc(allocator, path, max_state_bytes) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+
+    var buffer = std.ArrayList(u8).init(allocator);
+    var merged = false;
+    if (existing) |bytes| {
+        if (mergeStateIntoJson(allocator, bytes, state)) |root| {
+            try std.json.stringify(root, .{ .whitespace = .indent_2 }, buffer.writer());
+            merged = true;
+        } else |merge_err| {
+            std.debug.print("warning: rewriting {s} from scratch ({s})\n", .{ path, @errorName(merge_err) });
+        }
+    }
+    if (!merged) {
+        try std.json.stringify(state, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, buffer.writer());
+    }
+    try buffer.append('\n');
+    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = buffer.items });
+}
+
+fn mergeStateIntoJson(allocator: std.mem.Allocator, bytes: []const u8, state: State) !std.json.Value {
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{});
+    if (root != .object) return error.InvalidStateFile;
+    const stacks_val = root.object.getPtr("stacks") orelse return error.InvalidStateFile;
+    if (stacks_val.* != .array) return error.InvalidStateFile;
+    for (state.stacks, 0..) |st, i| {
+        if (i < stacks_val.array.items.len) {
+            try applyStackToJson(allocator, &stacks_val.array.items[i], st);
+        } else {
+            try stacks_val.array.append(try buildStackJson(allocator, st));
+        }
+    }
+    return root;
+}
+
+fn applyStackToJson(allocator: std.mem.Allocator, val: *std.json.Value, st: Stack) !void {
+    if (val.* != .object) return error.InvalidStateFile;
+    if (val.object.getPtr("trunk")) |trunk_val| {
+        if (trunk_val.* != .object) return error.InvalidStateFile;
+        try trunk_val.object.put("branch", .{ .string = st.trunk.branch });
+        try trunk_val.object.put("head", .{ .string = st.trunk.head });
+    }
+    const branches_val = val.object.getPtr("branches") orelse return error.InvalidStateFile;
+    if (branches_val.* != .array) return error.InvalidStateFile;
+
+    // Rebuild the array in typed-state order, reusing the existing JSON
+    // object for each surviving branch (preserving its unknown fields).
+    // Branches absent from the typed state (pruned) are dropped; new ones
+    // (created/adopted) get fresh objects at their position.
+    var rebuilt = std.json.Array.init(allocator);
+    for (st.branches) |b| {
+        var reused = false;
+        for (branches_val.array.items) |*bv| {
+            if (bv.* != .object) continue;
+            const name = bv.object.get("branch") orelse continue;
+            if (name != .string or !std.mem.eql(u8, name.string, b.branch)) continue;
+            try bv.object.put("base", .{ .string = b.base });
+            try rebuilt.append(bv.*);
+            reused = true;
+            break;
+        }
+        if (!reused) try rebuilt.append(try buildBranchJson(allocator, b));
+    }
+    branches_val.* = .{ .array = rebuilt };
+}
+
+fn buildBranchJson(allocator: std.mem.Allocator, b: StackBranch) !std.json.Value {
+    var obj = std.json.ObjectMap.init(allocator);
+    try obj.put("branch", .{ .string = b.branch });
+    try obj.put("base", .{ .string = b.base });
+    return .{ .object = obj };
+}
+
+fn buildStackJson(allocator: std.mem.Allocator, st: Stack) !std.json.Value {
+    var trunk = std.json.ObjectMap.init(allocator);
+    try trunk.put("branch", .{ .string = st.trunk.branch });
+    try trunk.put("head", .{ .string = st.trunk.head });
+    var branches = std.json.Array.init(allocator);
+    for (st.branches) |b| try branches.append(try buildBranchJson(allocator, b));
+    var obj = std.json.ObjectMap.init(allocator);
+    try obj.put("trunk", .{ .object = trunk });
+    try obj.put("branches", .{ .array = branches });
+    return .{ .object = obj };
+}
+
+pub fn slugify(allocator: std.mem.Allocator, message: []const u8) ![]u8 {
+    const buffer = try allocator.alloc(u8, message.len);
+    defer allocator.free(buffer);
+    var len: usize = 0;
+    for (message) |byte| {
+        const lower = std.ascii.toLower(byte);
+        if ((lower >= 'a' and lower <= 'z') or (lower >= '0' and lower <= '9')) {
+            buffer[len] = lower;
+            len += 1;
+        } else if (len > 0 and buffer[len - 1] != '-') {
+            buffer[len] = '-';
+            len += 1;
+        }
+    }
+    var slug = std.mem.trim(u8, buffer[0..len], "-");
+    if (slug.len > 60) slug = slug[0..60];
+    slug = std.mem.trimRight(u8, slug, "-");
+    if (slug.len == 0) return error.EmptySlug;
+    return allocator.dupe(u8, slug);
+}
+
+pub fn create(allocator: std.mem.Allocator, cwd: ?[]const u8, message: []const u8) ![]u8 {
+    const git_dir_result = try runGit(allocator, cwd, &.{ "rev-parse", "--absolute-git-dir" });
+    if (git_dir_result.exit_code != 0) {
+        std.debug.print("error: not a git repository\n", .{});
+        return error.NotAGitRepository;
+    }
+    const git_dir = std.mem.trimRight(u8, git_dir_result.stdout, "\n");
+
+    const branch_result = try runGitChecked(allocator, cwd, &.{ "branch", "--show-current" });
+    const current_branch = std.mem.trimRight(u8, branch_result.stdout, "\n");
+    if (current_branch.len == 0) {
+        std.debug.print("error: detached HEAD; check out a branch first\n", .{});
+        return error.DetachedHead;
+    }
+
+    var state = try readState(allocator, git_dir);
+
+    var target_stack: ?*Stack = null;
+    for (state.stacks) |*existing| {
+        for (existing.branches, 0..) |member, i| {
+            if (std.mem.eql(u8, member.branch, current_branch)) {
+                if (i != existing.branches.len - 1) {
+                    std.debug.print("error: can only create on top of the stack\n", .{});
+                    return error.NotTopOfStack;
+                }
+                target_stack = existing;
+            }
+        }
+    }
+
+    _ = try runGitChecked(allocator, cwd, &.{ "add", "--all" });
+    const status_result = try runGitChecked(allocator, cwd, &.{ "status", "--porcelain" });
+    if (std.mem.trim(u8, status_result.stdout, " \t\r\n").len == 0) {
+        std.debug.print("error: nothing to commit\n", .{});
+        return error.NothingToCommit;
+    }
+
+    const branch_name = slugify(allocator, message) catch |err| {
+        if (err == error.EmptySlug) {
+            std.debug.print("error: message produces an empty branch name\n", .{});
+        }
+        return err;
+    };
+
+    const ref = try std.fmt.allocPrint(allocator, "refs/heads/{s}", .{branch_name});
+    const verify_result = try runGit(allocator, cwd, &.{ "rev-parse", "--verify", "--quiet", ref });
+    if (verify_result.exit_code == 0) {
+        std.debug.print("error: branch '{s}' already exists\n", .{branch_name});
+        return error.BranchExists;
+    }
+
+    const head_result = try runGitChecked(allocator, cwd, &.{ "rev-parse", "HEAD" });
+    const parent_sha = std.mem.trimRight(u8, head_result.stdout, "\n");
+
+    _ = try runGitChecked(allocator, cwd, &.{ "switch", "-c", branch_name });
+    _ = try runGitChecked(allocator, cwd, &.{ "commit", "-m", message });
+
+    const new_branch = StackBranch{ .branch = branch_name, .base = parent_sha };
+    if (target_stack) |existing| {
+        const branches = try allocator.alloc(StackBranch, existing.branches.len + 1);
+        @memcpy(branches[0..existing.branches.len], existing.branches);
+        branches[existing.branches.len] = new_branch;
+        existing.branches = branches;
+    } else {
+        // Starting a new stack. If the current branch is itself a feature
+        // branch (not the repo's default branch), adopt it as the bottom of
+        // the stack rather than recording it as a trunk: feature branches
+        // merge and disappear from the remote, and sync must never treat
+        // one as the branch to fetch and fast-forward.
+        var trunk_branch = current_branch;
+        var trunk_head = parent_sha;
+        var adopted: ?StackBranch = null;
+        if (try defaultBranch(allocator, cwd)) |default| {
+            if (!std.mem.eql(u8, default, current_branch)) {
+                const default_tip = try runGit(allocator, cwd, &.{ "rev-parse", "--verify", "--quiet", default });
+                if (default_tip.exit_code == 0) {
+                    const cut_result = try runGit(allocator, cwd, &.{ "merge-base", current_branch, default });
+                    if (cut_result.exit_code == 0) {
+                        trunk_branch = default;
+                        trunk_head = std.mem.trimRight(u8, default_tip.stdout, "\n");
+                        adopted = .{
+                            .branch = current_branch,
+                            .base = std.mem.trimRight(u8, cut_result.stdout, "\n"),
+                        };
+                    }
+                }
+            }
+        }
+        const stacks = try allocator.alloc(Stack, state.stacks.len + 1);
+        @memcpy(stacks[0..state.stacks.len], state.stacks);
+        const branch_count: usize = if (adopted != null) 2 else 1;
+        const branches = try allocator.alloc(StackBranch, branch_count);
+        if (adopted) |bottom| {
+            branches[0] = bottom;
+            branches[1] = new_branch;
+        } else {
+            branches[0] = new_branch;
+        }
+        stacks[state.stacks.len] = .{
+            .trunk = .{ .branch = trunk_branch, .head = trunk_head },
+            .branches = branches,
+        };
+        state.stacks = stacks;
+    }
+    try writeState(allocator, git_dir, state);
+    return branch_name;
+}
+
+pub fn runCreate(allocator: std.mem.Allocator, args: []const [:0]u8) !void {
+    if (args.len != 2 or !std.mem.eql(u8, args[0], "-am")) {
+        std.debug.print("usage: d create -am <message>\n", .{});
+        std.process.exit(1);
+    }
+    const branch_name = create(allocator, null, args[1]) catch std.process.exit(1);
+    const stdout = std.io.getStdOut().writer();
+    try stdout.print("{s}\n", .{branch_name});
+}
+
+test "slugify basic" {
+    const slug = try slugify(std.testing.allocator, "Add user AUTH!!");
+    defer std.testing.allocator.free(slug);
+    try std.testing.expectEqualStrings("add-user-auth", slug);
+}
+
+test "slugify empty result errors" {
+    try std.testing.expectError(error.EmptySlug, slugify(std.testing.allocator, "  ///  "));
+}
+
+test "slugify truncates to 60 without trailing dash" {
+    const message = "a" ** 59 ++ " " ++ "b" ** 20;
+    try std.testing.expectEqual(@as(usize, 80), message.len);
+    const slug = try slugify(std.testing.allocator, message);
+    defer std.testing.allocator.free(slug);
+    try std.testing.expect(slug.len <= 60);
+    try std.testing.expect(slug[slug.len - 1] != '-');
+    try std.testing.expectEqualStrings("a" ** 59, slug);
+}
+
+test "slugify strips unicode and keeps digits" {
+    const slug = try slugify(std.testing.allocator, "héllo 🚀 wörld v2");
+    defer std.testing.allocator.free(slug);
+    try std.testing.expectEqualStrings("h-llo-w-rld-v2", slug);
+}
+
+const example_state_json =
+    \\{
+    \\  "schemaVersion": 1,
+    \\  "repository": "",
+    \\  "stacks": [
+    \\    {
+    \\      "trunk": { "branch": "main", "head": "bd75f8da2b530246870dfcf4fabf6e0bdb545c5b" },
+    \\      "branches": [
+    \\        { "branch": "s1", "base": "bd75f8da2b530246870dfcf4fabf6e0bdb545c5b" },
+    \\        { "branch": "s2", "base": "0123456789abcdef0123456789abcdef01234567" }
+    \\      ]
+    \\    }
+    \\  ]
+    \\}
+;
+
+fn expectStateEqual(expected: State, actual: State) !void {
+    try std.testing.expectEqual(expected.schemaVersion, actual.schemaVersion);
+    try std.testing.expectEqualStrings(expected.repository, actual.repository);
+    try std.testing.expectEqual(expected.stacks.len, actual.stacks.len);
+    for (expected.stacks, actual.stacks) |e, a| {
+        try std.testing.expectEqualStrings(e.trunk.branch, a.trunk.branch);
+        try std.testing.expectEqualStrings(e.trunk.head, a.trunk.head);
+        try std.testing.expectEqual(e.branches.len, a.branches.len);
+        for (e.branches, a.branches) |eb, ab| {
+            try std.testing.expectEqualStrings(eb.branch, ab.branch);
+            try std.testing.expectEqualStrings(eb.base, ab.base);
+        }
+    }
+}
+
+test "gh-stack state json round trip" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const state = try parseState(allocator, example_state_json);
+    try std.testing.expectEqual(@as(usize, 1), state.stacks.len);
+    try std.testing.expectEqualStrings("main", state.stacks[0].trunk.branch);
+    try std.testing.expectEqualStrings("s2", state.stacks[0].branches[1].branch);
+
+    var buffer = std.ArrayList(u8).init(allocator);
+    try std.json.stringify(state, .{ .whitespace = .indent_2 }, buffer.writer());
+    const reparsed = try parseState(allocator, buffer.items);
+    try expectStateEqual(state, reparsed);
+}
+
+test "unsupported schema version errors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const json = "{\"schemaVersion\":2,\"repository\":\"\",\"stacks\":[]}";
+    try std.testing.expectError(error.UnsupportedSchemaVersion, parseState(arena.allocator(), json));
+}
+
+test "readState missing file yields no stacks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(arena.allocator(), ".");
+    const state = try readState(arena.allocator(), dir_path);
+    try std.testing.expectEqual(@as(usize, 0), state.stacks.len);
+}
+
+fn createBackdatedLock(dir: std.fs.Dir) !void {
+    const file = try dir.createFile(lock_file_name, .{});
+    defer file.close();
+    const past = std.time.nanoTimestamp() - 10 * std.time.ns_per_s;
+    try file.updateTimes(past, past);
+}
+
+fn emptyState(allocator: std.mem.Allocator) !State {
+    return .{ .schemaVersion = 1, .repository = "", .stacks = try allocator.alloc(Stack, 0) };
+}
+
+test "writeState fails when fresh lock file exists" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    try tmp.dir.writeFile(.{ .sub_path = lock_file_name, .data = "" });
+    try std.testing.expectError(error.StateLocked, writeState(allocator, dir_path, try emptyState(allocator)));
+    try tmp.dir.access(lock_file_name, .{});
+}
+
+test "writeState takes over a stale lock and cleans up" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    try createBackdatedLock(tmp.dir);
+
+    try writeState(allocator, dir_path, try emptyState(allocator));
+
+    try tmp.dir.access(state_file_name, .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(lock_file_name, .{}));
+    const state = try readState(allocator, dir_path);
+    try std.testing.expectEqual(@as(usize, 0), state.stacks.len);
+}
+
+test "checkLock fails on fresh lock and keeps it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    try tmp.dir.writeFile(.{ .sub_path = lock_file_name, .data = "" });
+    try std.testing.expectError(error.StateLocked, checkLock(allocator, dir_path));
+    try tmp.dir.access(lock_file_name, .{});
+}
+
+test "checkLock deletes a stale lock and succeeds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+
+    try checkLock(allocator, dir_path);
+
+    try createBackdatedLock(tmp.dir);
+    try checkLock(allocator, dir_path);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(lock_file_name, .{}));
+}
+
+fn setupRepo(allocator: std.mem.Allocator, repo: []const u8) !void {
+    _ = try runGitChecked(allocator, repo, &.{ "init", "-b", "main" });
+    _ = try runGitChecked(allocator, repo, &.{ "config", "user.email", "test@example.com" });
+    _ = try runGitChecked(allocator, repo, &.{ "config", "user.name", "Test" });
+    _ = try runGitChecked(allocator, repo, &.{ "config", "commit.gpgsign", "false" });
+    try addFile(allocator, repo, "README.md", "init\n");
+    _ = try runGitChecked(allocator, repo, &.{ "add", "--all" });
+    _ = try runGitChecked(allocator, repo, &.{ "commit", "-m", "initial" });
+}
+
+fn addFile(allocator: std.mem.Allocator, repo: []const u8, name: []const u8, data: []const u8) !void {
+    const path = try std.fs.path.join(allocator, &.{ repo, name });
+    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = data });
+}
+
+fn revParse(allocator: std.mem.Allocator, repo: []const u8, ref: []const u8) ![]const u8 {
+    const result = try runGitChecked(allocator, repo, &.{ "rev-parse", ref });
+    return std.mem.trimRight(u8, result.stdout, "\n");
+}
+
+fn currentBranch(allocator: std.mem.Allocator, repo: []const u8) ![]const u8 {
+    const result = try runGitChecked(allocator, repo, &.{ "branch", "--show-current" });
+    return std.mem.trimRight(u8, result.stdout, "\n");
+}
+
+fn repoState(allocator: std.mem.Allocator, repo: []const u8) !State {
+    const git_dir = try std.fs.path.join(allocator, &.{ repo, ".git" });
+    return readState(allocator, git_dir);
+}
+
+test "create starts a new stack from trunk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.realpathAlloc(allocator, ".");
+    try setupRepo(allocator, repo);
+    const trunk_sha = try revParse(allocator, repo, "HEAD");
+
+    try addFile(allocator, repo, "feature.txt", "one\n");
+    const name = try create(allocator, repo, "hello world");
+    try std.testing.expectEqualStrings("hello-world", name);
+    try std.testing.expectEqualStrings("hello-world", try currentBranch(allocator, repo));
+
+    const subject = try runGitChecked(allocator, repo, &.{ "log", "-1", "--format=%s" });
+    try std.testing.expectEqualStrings("hello world", std.mem.trimRight(u8, subject.stdout, "\n"));
+
+    const state = try repoState(allocator, repo);
+    try std.testing.expectEqual(@as(u32, 1), state.schemaVersion);
+    try std.testing.expectEqual(@as(usize, 1), state.stacks.len);
+    try std.testing.expectEqualStrings("main", state.stacks[0].trunk.branch);
+    try std.testing.expectEqualStrings(trunk_sha, state.stacks[0].trunk.head);
+    try std.testing.expectEqual(@as(usize, 1), state.stacks[0].branches.len);
+    try std.testing.expectEqualStrings("hello-world", state.stacks[0].branches[0].branch);
+    try std.testing.expectEqualStrings(trunk_sha, state.stacks[0].branches[0].base);
+}
+
+test "create appends to top of stack" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.realpathAlloc(allocator, ".");
+    try setupRepo(allocator, repo);
+    const trunk_sha = try revParse(allocator, repo, "HEAD");
+
+    try addFile(allocator, repo, "one.txt", "one\n");
+    _ = try create(allocator, repo, "first change");
+    const first_tip = try revParse(allocator, repo, "first-change");
+
+    try addFile(allocator, repo, "two.txt", "two\n");
+    const name = try create(allocator, repo, "second change");
+    try std.testing.expectEqualStrings("second-change", name);
+
+    const state = try repoState(allocator, repo);
+    try std.testing.expectEqual(@as(usize, 1), state.stacks.len);
+    try std.testing.expectEqualStrings("main", state.stacks[0].trunk.branch);
+    try std.testing.expectEqualStrings(trunk_sha, state.stacks[0].trunk.head);
+    try std.testing.expectEqual(@as(usize, 2), state.stacks[0].branches.len);
+    try std.testing.expectEqualStrings("first-change", state.stacks[0].branches[0].branch);
+    try std.testing.expectEqualStrings(trunk_sha, state.stacks[0].branches[0].base);
+    try std.testing.expectEqualStrings("second-change", state.stacks[0].branches[1].branch);
+    try std.testing.expectEqualStrings(first_tip, state.stacks[0].branches[1].base);
+}
+
+test "create from mid-stack fails and changes nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.realpathAlloc(allocator, ".");
+    try setupRepo(allocator, repo);
+
+    try addFile(allocator, repo, "one.txt", "one\n");
+    _ = try create(allocator, repo, "first change");
+    try addFile(allocator, repo, "two.txt", "two\n");
+    _ = try create(allocator, repo, "second change");
+
+    _ = try runGitChecked(allocator, repo, &.{ "switch", "first-change" });
+    try addFile(allocator, repo, "three.txt", "three\n");
+    try std.testing.expectError(error.NotTopOfStack, create(allocator, repo, "third change"));
+
+    const state = try repoState(allocator, repo);
+    try std.testing.expectEqual(@as(usize, 1), state.stacks.len);
+    try std.testing.expectEqual(@as(usize, 2), state.stacks[0].branches.len);
+    const verify = try runGit(allocator, repo, &.{ "rev-parse", "--verify", "--quiet", "refs/heads/third-change" });
+    try std.testing.expect(verify.exit_code != 0);
+    try std.testing.expectEqualStrings("first-change", try currentBranch(allocator, repo));
+}
+
+test "create with nothing to commit fails and changes nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.realpathAlloc(allocator, ".");
+    try setupRepo(allocator, repo);
+
+    try std.testing.expectError(error.NothingToCommit, create(allocator, repo, "no changes"));
+
+    const state = try repoState(allocator, repo);
+    try std.testing.expectEqual(@as(usize, 0), state.stacks.len);
+    const verify = try runGit(allocator, repo, &.{ "rev-parse", "--verify", "--quiet", "refs/heads/no-changes" });
+    try std.testing.expect(verify.exit_code != 0);
+    try std.testing.expectEqualStrings("main", try currentBranch(allocator, repo));
+}
+
+test "create fails on branch name collision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.realpathAlloc(allocator, ".");
+    try setupRepo(allocator, repo);
+
+    _ = try runGitChecked(allocator, repo, &.{ "branch", "hello-world" });
+    try addFile(allocator, repo, "one.txt", "one\n");
+    try std.testing.expectError(error.BranchExists, create(allocator, repo, "Hello World!"));
+
+    const state = try repoState(allocator, repo);
+    try std.testing.expectEqual(@as(usize, 0), state.stacks.len);
+    try std.testing.expectEqualStrings("main", try currentBranch(allocator, repo));
+}
+
+// Shaped like a real gh-stack file: pullRequest objects, per-branch heads,
+// and fields no version of this tool knows about.
+const rich_state_fixture =
+    \\{
+    \\  "schemaVersion": 1,
+    \\  "repository": "github.com:acme/web",
+    \\  "futureTopLevel": { "keep": true },
+    \\  "stacks": [
+    \\    {
+    \\      "trunk": { "branch": "main", "head": "aaaa000" },
+    \\      "customStackField": 7,
+    \\      "branches": [
+    \\        {
+    \\          "branch": "b1",
+    \\          "base": "aaaa000",
+    \\          "head": "bbbb111",
+    \\          "pullRequest": {
+    \\            "number": 9671,
+    \\            "id": "PR_kwDOOOAQ",
+    \\            "url": "https://github.com/acme/web/pull/9671",
+    \\            "merged": true,
+    \\            "futurePrField": "keep"
+    \\          }
+    \\        }
+    \\      ]
+    \\    }
+    \\  ]
+    \\}
+;
+
+test "readState tolerates and writeState preserves unknown gh-stack fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+
+    const state_path = try std.fs.path.join(allocator, &.{ dir, state_file_name });
+    try std.fs.cwd().writeFile(.{ .sub_path = state_path, .data = rich_state_fixture });
+
+    const state = try readState(allocator, dir);
+    try std.testing.expectEqualStrings("aaaa000", state.stacks[0].branches[0].base);
+    try std.testing.expect(state.stacks[0].branches[0].pullRequest.?.merged.?);
+
+    // Mutate what we own and write back.
+    state.stacks[0].trunk.head = "cccc222";
+    state.stacks[0].branches[0].base = "cccc222";
+    try writeState(allocator, dir, state);
+
+    const raw = try std.fs.cwd().readFileAlloc(allocator, state_path, max_state_bytes);
+    for ([_][]const u8{
+        "futureTopLevel",      "customStackField", "futurePrField",
+        "PR_kwDOOOAQ",         "bbbb111",          "cccc222",
+        "github.com:acme/web",
+    }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, raw, needle) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"base\": \"aaaa000\"") == null);
+
+    const reread = try readState(allocator, dir);
+    try std.testing.expectEqualStrings("cccc222", reread.stacks[0].branches[0].base);
+    try std.testing.expectEqualStrings("cccc222", reread.stacks[0].trunk.head);
+}
+
+test "writeState prunes, reorders, and renames trunk preserving fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+
+    const state_path = try std.fs.path.join(allocator, &.{ dir, state_file_name });
+    try std.fs.cwd().writeFile(.{ .sub_path = state_path, .data = rich_state_fixture });
+
+    // Adopt "adopted0" at the bottom, drop merged "b1", rename the trunk.
+    const branches = try allocator.alloc(StackBranch, 1);
+    branches[0] = .{ .branch = "adopted0", .base = "dddd333" };
+    const stacks = try allocator.alloc(Stack, 1);
+    stacks[0] = .{ .trunk = .{ .branch = "main", .head = "eeee444" }, .branches = branches };
+    try writeState(allocator, dir, .{ .schemaVersion = 1, .repository = "", .stacks = stacks });
+
+    const raw = try std.fs.cwd().readFileAlloc(allocator, state_path, max_state_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "adopted0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"b1\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "PR_kwDOOOAQ") == null); // b1's PR went with it
+    try std.testing.expect(std.mem.indexOf(u8, raw, "futureTopLevel") != null); // top-level unknowns survive
+    const reread = try readState(allocator, dir);
+    try std.testing.expectEqualStrings("main", reread.stacks[0].trunk.branch);
+    try std.testing.expectEqualStrings("eeee444", reread.stacks[0].trunk.head);
+    try std.testing.expectEqual(@as(usize, 1), reread.stacks[0].branches.len);
+}
+
+test "create adopts an untracked feature branch onto the default branch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(allocator, ".");
+
+    const remote = try std.fs.path.join(allocator, &.{ root, "remote.git" });
+    const repo = try std.fs.path.join(allocator, &.{ root, "work" });
+    _ = try runGitChecked(allocator, root, &.{ "init", "--bare", "-b", "main", remote });
+    _ = try runGitChecked(allocator, root, &.{ "clone", remote, repo });
+    _ = try runGitChecked(allocator, repo, &.{ "config", "user.email", "t@e.com" });
+    _ = try runGitChecked(allocator, repo, &.{ "config", "user.name", "T" });
+    _ = try runGitChecked(allocator, repo, &.{ "config", "commit.gpgsign", "false" });
+    const f = try std.fs.path.join(allocator, &.{ repo, "f.txt" });
+    try std.fs.cwd().writeFile(.{ .sub_path = f, .data = "base\n" });
+    _ = try runGitChecked(allocator, repo, &.{ "add", "--all" });
+    _ = try runGitChecked(allocator, repo, &.{ "commit", "-m", "base" });
+    _ = try runGitChecked(allocator, repo, &.{ "branch", "-M", "main" });
+    _ = try runGitChecked(allocator, repo, &.{ "push", "-u", "origin", "main" });
+    _ = try runGitChecked(allocator, repo, &.{ "remote", "set-head", "origin", "main" });
+    const main_tip_result = try runGitChecked(allocator, repo, &.{ "rev-parse", "main" });
+    const main_tip = std.mem.trimRight(u8, main_tip_result.stdout, "\n");
+
+    // Untracked feature branch with one commit, then create on top of it.
+    _ = try runGitChecked(allocator, repo, &.{ "switch", "-c", "feat1" });
+    const g = try std.fs.path.join(allocator, &.{ repo, "g.txt" });
+    try std.fs.cwd().writeFile(.{ .sub_path = g, .data = "one\n" });
+    _ = try runGitChecked(allocator, repo, &.{ "add", "--all" });
+    _ = try runGitChecked(allocator, repo, &.{ "commit", "-m", "feat one" });
+    const feat1_tip_result = try runGitChecked(allocator, repo, &.{ "rev-parse", "feat1" });
+    const feat1_tip = std.mem.trimRight(u8, feat1_tip_result.stdout, "\n");
+
+    const h = try std.fs.path.join(allocator, &.{ repo, "h.txt" });
+    try std.fs.cwd().writeFile(.{ .sub_path = h, .data = "two\n" });
+    const name = try create(allocator, repo, "layer two");
+    try std.testing.expectEqualStrings("layer-two", name);
+
+    const git_dir = try std.fs.path.join(allocator, &.{ repo, ".git" });
+    const state = try readState(allocator, git_dir);
+    try std.testing.expectEqualStrings("main", state.stacks[0].trunk.branch);
+    try std.testing.expectEqual(@as(usize, 2), state.stacks[0].branches.len);
+    try std.testing.expectEqualStrings("feat1", state.stacks[0].branches[0].branch);
+    try std.testing.expectEqualStrings(main_tip, state.stacks[0].branches[0].base);
+    try std.testing.expectEqualStrings("layer-two", state.stacks[0].branches[1].branch);
+    try std.testing.expectEqualStrings(feat1_tip, state.stacks[0].branches[1].base);
+}
