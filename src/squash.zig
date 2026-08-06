@@ -20,6 +20,22 @@ fn revParse(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8, ref: []c
     return std.mem.trimEnd(u8, result.stdout, "\n");
 }
 
+/// Parses `git replay` output ("update refs/heads/<name> <new> <old>"
+/// per rewritten ref) and returns the new tip for `branch`, if present.
+fn findReplayedTip(replay_stdout: []const u8, branch: []const u8) ?[]const u8 {
+    var lines = std.mem.tokenizeScalar(u8, replay_stdout, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        const action = fields.next() orelse continue;
+        if (!std.mem.eql(u8, action, "update")) continue;
+        const ref = fields.next() orelse continue;
+        const prefix = "refs/heads/";
+        if (!std.mem.startsWith(u8, ref, prefix) or !std.mem.eql(u8, ref[prefix.len..], branch)) continue;
+        return fields.next();
+    }
+    return null;
+}
+
 pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void {
     const git_dir_result = try stack.runGit(allocator, io, cwd, &.{ "rev-parse", "--absolute-git-dir" });
     if (git_dir_result.exit_code != 0) {
@@ -53,14 +69,22 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
         return error.NotOnStackBranch;
     };
 
-    const status_result = try runGitChecked(allocator, io, cwd, &.{ "status", "--porcelain" });
+    // Squash never touches the worktree or index (it is pure ref/object
+    // rewriting below), so untracked files are harmless; only tracked
+    // changes (staged or unstaged) would make the result confusing.
+    // Skipping untracked enumeration also avoids the slowest part of
+    // `status` on large repos.
+    const status_result = try runGitChecked(allocator, io, cwd, &.{ "status", "--porcelain", "-uno" });
     if (std.mem.trim(u8, status_result.stdout, " \t\r\n").len != 0) {
         std.debug.print("error: uncommitted changes\n", .{});
         return error.UncommittedChanges;
     }
 
     const parent = if (branch_index == 0) target.trunk.branch else target.branches[branch_index - 1].branch;
-    const parent_tip = try revParse(allocator, io, cwd, parent);
+    const tips_result = try runGitChecked(allocator, io, cwd, &.{ "rev-parse", "HEAD", parent });
+    var tips_lines = std.mem.tokenizeScalar(u8, tips_result.stdout, '\n');
+    const old_tip = tips_lines.next() orelse return error.GitCommandFailed;
+    const parent_tip = tips_lines.next() orelse return error.GitCommandFailed;
 
     const merge_base_result = try runGitChecked(allocator, io, cwd, &.{ "merge-base", "HEAD", parent_tip });
     const base = std.mem.trimEnd(u8, merge_base_result.stdout, "\n");
@@ -70,46 +94,64 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
     }
 
     const range = try std.fmt.allocPrint(allocator, "{s}..HEAD", .{base});
-    const count_result = try runGitChecked(allocator, io, cwd, &.{ "rev-list", "--count", range });
-    const commit_count = try std.fmt.parseInt(usize, std.mem.trimEnd(u8, count_result.stdout, "\n"), 10);
-    if (commit_count == 0) {
+    const list_result = try runGitChecked(allocator, io, cwd, &.{ "rev-list", "--reverse", range });
+    var list_lines = std.mem.tokenizeScalar(u8, list_result.stdout, '\n');
+    const oldest_sha = list_lines.next() orelse {
         std.debug.print("error: no commits to squash\n", .{});
         return error.NoCommitsToSquash;
-    }
+    };
+    var commit_count: usize = 1;
+    while (list_lines.next()) |_| commit_count += 1;
     if (commit_count == 1) {
         try output.write(io, "already a single commit\n");
         return;
     }
 
-    const oldest_result = try runGitChecked(allocator, io, cwd, &.{ "rev-list", "--reverse", range });
-    var oldest_lines = std.mem.tokenizeScalar(u8, oldest_result.stdout, '\n');
-    const oldest_sha = oldest_lines.next() orelse return error.NoCommitsToSquash;
     const message_result = try runGitChecked(allocator, io, cwd, &.{ "log", "-1", "--format=%B", oldest_sha });
     const message = message_result.stdout;
 
-    const old_tip = try revParse(allocator, io, cwd, "HEAD");
-    _ = try runGitChecked(allocator, io, cwd, &.{ "reset", "--soft", base });
-    _ = try runGitChecked(allocator, io, cwd, &.{ "commit", "-m", message });
-    const new_tip = try revParse(allocator, io, cwd, "HEAD");
+    // Build the squashed commit directly: same tree as the old tip,
+    // parented on the base. No worktree/index mutation (`reset` + `commit`
+    // both pay worktree-sized costs and re-run commit hooks).
+    const tree_arg = try std.fmt.allocPrint(allocator, "{s}^{{tree}}", .{old_tip});
+    const commit_tree_result = try runGitChecked(allocator, io, cwd, &.{ "commit-tree", tree_arg, "-p", base, "-m", message });
+    const new_tip = std.mem.trimEnd(u8, commit_tree_result.stdout, "\n");
 
+    // The squashed commit's tree is identical to the old tip's, so
+    // replaying children onto it can never conflict. `git replay` rewrites
+    // the whole child chain in memory (no checkouts); --ref-action=print
+    // makes it report `update <ref> <new> <old>` lines instead of updating
+    // refs itself, keeping all mutations at the end of this function.
     const children = target.branches[branch_index + 1 ..];
     const child_new_tips = try allocator.alloc([]const u8, children.len);
-    var prev_old = old_tip;
-    var prev_new = new_tip;
-    for (children, 0..) |child, i| {
-        const old_child = try revParse(allocator, io, cwd, child.branch);
-        const rebase_result = try stack.runGit(allocator, io, cwd, &.{ "rebase", "--onto", prev_new, prev_old, child.branch });
-        if (rebase_result.exit_code != 0) {
-            _ = try stack.runGit(allocator, io, cwd, &.{ "rebase", "--abort" });
-            std.debug.print("error: failed to restack '{s}': {s}\n", .{ child.branch, rebase_result.stderr });
+    if (children.len > 0) {
+        const not_old_tip = try std.fmt.allocPrint(allocator, "^{s}", .{old_tip});
+        var replay_argv: std.ArrayList([]const u8) = .empty;
+        try replay_argv.appendSlice(allocator, &.{ "replay", "--ref-action=print", "--onto", new_tip, not_old_tip });
+        for (children) |child| try replay_argv.append(allocator, child.branch);
+        const replay_result = try stack.runGit(allocator, io, cwd, replay_argv.items);
+        if (replay_result.exit_code != 0) {
+            std.debug.print("error: failed to restack children: {s}\n", .{replay_result.stderr});
             return error.RestackFailed;
         }
-        child_new_tips[i] = try revParse(allocator, io, cwd, child.branch);
-        prev_old = old_child;
-        prev_new = child_new_tips[i];
+        for (children, 0..) |child, i| {
+            child_new_tips[i] = findReplayedTip(replay_result.stdout, child.branch) orelse {
+                std.debug.print("error: replay did not rewrite '{s}'\n", .{child.branch});
+                return error.RestackFailed;
+            };
+        }
     }
 
-    _ = try runGitChecked(allocator, io, cwd, &.{ "switch", current_branch });
+    // All mutations happen here, at the end, as compare-and-swap ref
+    // updates. HEAD still points at the current branch and the new tip has
+    // the same tree, so the worktree and index stay valid; no `switch`
+    // back is needed.
+    const current_ref = try std.fmt.allocPrint(allocator, "refs/heads/{s}", .{current_branch});
+    _ = try runGitChecked(allocator, io, cwd, &.{ "update-ref", current_ref, new_tip, old_tip });
+    for (children, 0..) |child, i| {
+        const child_ref = try std.fmt.allocPrint(allocator, "refs/heads/{s}", .{child.branch});
+        _ = try runGitChecked(allocator, io, cwd, &.{ "update-ref", child_ref, child_new_tips[i] });
+    }
 
     for (children, 0..) |*child, i| {
         child.base = if (i == 0) new_tip else child_new_tips[i - 1];

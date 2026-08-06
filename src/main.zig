@@ -41,6 +41,9 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const io = init.io;
     const argv = try init.minimal.args.toSlice(allocator);
+    if (init.environ_map.get("D_TIMING")) |v| {
+        if (v.len > 0 and !std.mem.eql(u8, v, "0")) stack.timing_enabled = true;
+    }
     if (argv.len >= 2) {
         if (std.mem.eql(u8, argv[1], "create")) {
             return stack.runCreate(allocator, io, argv[2..]);

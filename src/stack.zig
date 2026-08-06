@@ -10,18 +10,27 @@ pub const GitResult = struct {
     exit_code: u8,
 };
 
+/// Set from main when D_TIMING=1; prints per-git-command wall time to stderr.
+pub var timing_enabled: bool = false;
+
 pub fn runGit(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8, args: []const []const u8) !GitResult {
     const argv = try allocator.alloc([]const u8, args.len + 1);
     defer allocator.free(argv);
     argv[0] = "git";
     @memcpy(argv[1..], args);
 
+    const start = std.Io.Clock.real.now(io);
     const result = try std.process.run(allocator, io, .{
         .argv = argv,
         .cwd = if (cwd) |path| .{ .path = path } else .inherit,
         .stdout_limit = .limited(10 * 1024 * 1024),
         .stderr_limit = .limited(10 * 1024 * 1024),
     });
+    if (timing_enabled) {
+        const elapsed_ns = std.Io.Clock.real.now(io).nanoseconds - start.nanoseconds;
+        const joined = std.mem.join(allocator, " ", args) catch args[0];
+        std.debug.print("[timing] {d: >8.1}ms  git {s}\n", .{ @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms, joined });
+    }
     const exit_code: u8 = switch (result.term) {
         .exited => |code| code,
         else => 255,
@@ -324,10 +333,17 @@ pub fn create(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8, messag
     }
 
     _ = try runGitChecked(allocator, io, cwd, &.{ "add", "--all" });
-    const status_result = try runGitChecked(allocator, io, cwd, &.{ "status", "--porcelain" });
-    if (std.mem.trim(u8, status_result.stdout, " \t\r\n").len == 0) {
+    // Everything is staged now, so index-vs-HEAD answers "anything to
+    // commit?" without a second full worktree scan (a `status` here costs
+    // ~100ms+ on large repos; this is index-only).
+    const staged_result = try runGit(allocator, io, cwd, &.{ "diff", "--cached", "--quiet" });
+    if (staged_result.exit_code == 0) {
         std.debug.print("error: nothing to commit\n", .{});
         return error.NothingToCommit;
+    }
+    if (staged_result.exit_code != 1) {
+        std.debug.print("git diff --cached failed ({d}): {s}", .{ staged_result.exit_code, staged_result.stderr });
+        return error.GitCommandFailed;
     }
 
     const branch_name = slugify(allocator, message) catch |err| {
