@@ -140,7 +140,7 @@ pub fn rankToken(
 
 pub fn hasSeparator(str: []const u8) bool {
     for (str) |byte| {
-        if (byte == std.fs.path.sep) return true;
+        if (byte == std.Io.Dir.path.sep) return true;
     }
     return false;
 }
@@ -203,24 +203,10 @@ fn scanToEnd(
 
 inline fn isStartOfWord(byte: u8) bool {
     return switch (byte) {
-        std.fs.path.sep, '_', '-', '.', ' ' => true,
+        std.Io.Dir.path.sep, '_', '-', '.', ' ' => true,
         else => false,
     };
 }
-
-// fn getCandidatesSubDir(allocator: std.mem.Allocator, first: []const u8, second: []const u8, third: []const u8, fouth: []const u8) ![]const []const u8 {
-//     const newPath = try std.mem.join(allocator, "/", &[_][]const u8{ first, second, third, fourth });
-//     var fileDir = try std.fs.openIterableDirAbsolute(newPath, .{});
-//     defer fileDir.close();
-//     var iterator = fileDir.iterate();
-//     var list = try std.ArrayList(u8).initCapacity(allocator, 50);
-//     defer list.deinit();
-//     while (try iterator.next()) |entry| {
-//         const entryPath = try std.mem.join(allocator, "/", &[_][]const u8{ first, second, third, entry.name });
-//     }
-
-//     return list;
-// }
 
 fn indexOf(
     comptime T: type,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const output = @import("output.zig");
 const rank = @import("rank.zig");
 const stack = @import("stack.zig");
 const squash = @import("squash.zig");
@@ -36,27 +37,26 @@ const Args = struct { cmd: Command, homePath: []const u8, srcPath: []const u8, h
 
 const TC_PREFIX = "d-tclone-";
 
-pub fn main() !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-
-    const argv = try std.process.argsAlloc(arena.allocator());
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.arena.allocator();
+    const io = init.io;
+    const argv = try init.minimal.args.toSlice(allocator);
     if (argv.len >= 2) {
         if (std.mem.eql(u8, argv[1], "create")) {
-            return stack.runCreate(arena.allocator(), argv[2..]);
+            return stack.runCreate(allocator, io, argv[2..]);
         }
         if (std.mem.eql(u8, argv[1], "squash")) {
-            return squash.run(arena.allocator()) catch std.process.exit(1);
+            return squash.run(allocator, io) catch std.process.exit(1);
         }
         if (std.mem.eql(u8, argv[1], "sync")) {
-            return sync.run(arena.allocator()) catch std.process.exit(1);
+            return sync.run(allocator, io, init.minimal.environ) catch std.process.exit(1);
         }
         if (std.mem.eql(u8, argv[1], "continue")) {
-            return sync.runContinue(arena.allocator()) catch std.process.exit(1);
+            return sync.runContinue(allocator, io) catch std.process.exit(1);
         }
     }
 
-    const args = parseArgs(arena.allocator()) catch |e| {
+    const args = parseArgs(argv, init.environ_map) catch |e| {
         switch (e) {
             error.InvalidArgs => {
                 std.debug.print(help, .{});
@@ -67,24 +67,22 @@ pub fn main() !void {
     };
 
     const command = switch (args.cmd) {
-        .cd => try handleCdCommand(arena.allocator(), args),
-        .clone => try handleCloneCommand(arena.allocator(), args),
-        .open => try handleOpenPRCommand(arena.allocator()),
-        .tclone => try handleTcloneCreate(arena.allocator(), args),
-        .tclone_list => try handleTcloneList(arena.allocator()),
+        .cd => try handleCdCommand(allocator, io, args),
+        .clone => try handleCloneCommand(allocator, args),
+        .open => try handleOpenPRCommand(allocator, io),
+        .tclone => try handleTcloneCreate(allocator, io, init.environ_map, args),
+        .tclone_list => try handleTcloneList(allocator, io, init.environ_map),
     } orelse {
         std.debug.print("no match found\n", .{});
         std.process.exit(1);
     };
 
-    const stdout = std.io.getStdOut().writer();
-    _ = try stdout.write(command);
+    try output.write(io, command);
 }
 
 const ErrorD = error{ InvalidArgs, NoHomeVar, OutOfMemory, EnvironmentVariableNotFound, Overflow, InvalidWtf8 };
 
-fn parseArgs(allocator: std.mem.Allocator) ErrorD!Args {
-    const argv = try std.process.argsAlloc(allocator);
+fn parseArgs(argv: []const [:0]const u8, environ: *const std.process.Environ.Map) ErrorD!Args {
     if (argv.len < 2 or argv.len > 6) return ErrorD.InvalidArgs;
 
     // Support -v as the last argument for any command
@@ -138,19 +136,16 @@ fn parseArgs(allocator: std.mem.Allocator) ErrorD!Args {
 
     const srcPath = "src";
     const hostPath = "github.com";
-    const homePath = try std.process.getEnvVarOwned(allocator, HOME);
+    const homePath = environ.get(HOME) orelse return ErrorD.NoHomeVar;
 
     return Args{ .cmd = cmd, .homePath = homePath, .srcPath = srcPath, .hostPath = hostPath, .destination = destination, .verbose = verbose };
 }
 
-fn getTmpBasePath(allocator: std.mem.Allocator) ![]const u8 {
-    const tmp = std.process.getEnvVarOwned(allocator, "TMPDIR") catch |e| switch (e) {
-        error.EnvironmentVariableNotFound => return try std.mem.concat(allocator, comptime u8, &[_][]const u8{"/tmp"}),
-        else => return e,
-    };
+fn getTmpBasePath(allocator: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
+    const tmp = environ.get("TMPDIR") orelse return allocator.dupe(u8, "/tmp");
     // trim trailing slashes
-    const trimmed = std.mem.trimRight(u8, tmp, "/");
-    return trimmed;
+    const trimmed = std.mem.trimEnd(u8, tmp, "/");
+    return allocator.dupe(u8, trimmed);
 }
 
 fn quoteSingle(allocator: std.mem.Allocator, s: []const u8) ![]const u8 {
@@ -159,33 +154,33 @@ fn quoteSingle(allocator: std.mem.Allocator, s: []const u8) ![]const u8 {
     return try std.mem.concat(allocator, comptime u8, &[_][]const u8{ "'", s, "'" });
 }
 
-fn handleTcloneList(allocator: std.mem.Allocator) !?[]const u8 {
-    const tmpBase = try getTmpBasePath(allocator);
+fn handleTcloneList(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !?[]const u8 {
+    const tmpBase = try getTmpBasePath(allocator, environ);
     defer allocator.free(tmpBase);
-    var dir = try std.fs.openDirAbsolute(tmpBase, .{});
-    defer dir.close();
+    var dir = try std.Io.Dir.openDirAbsolute(io, tmpBase, .{ .iterate = true });
+    defer dir.close(io);
 
-    var items = std.ArrayList([]const u8).init(allocator);
-    defer items.deinit();
+    var items: std.ArrayList([]const u8) = .empty;
+    defer items.deinit(allocator);
 
     var it = dir.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
         if (!std.mem.startsWith(u8, entry.name, TC_PREFIX)) continue;
         // entry is the owner-level directory, enumerate its child dirs
         const owner_path = try std.mem.join(allocator, "/", &[_][]const u8{ tmpBase, entry.name });
-        var owner_dir = std.fs.openDirAbsolute(owner_path, .{}) catch |e| {
+        var owner_dir = std.Io.Dir.openDirAbsolute(io, owner_path, .{ .iterate = true }) catch |e| {
             allocator.free(owner_path);
             return e;
         };
-        defer owner_dir.close();
+        defer owner_dir.close(io);
         defer allocator.free(owner_path);
 
         var sub_it = owner_dir.iterate();
-        while (try sub_it.next()) |sub| {
+        while (try sub_it.next(io)) |sub| {
             if (sub.kind != .directory) continue;
             const leaf = try std.mem.join(allocator, "/", &[_][]const u8{ tmpBase, entry.name, sub.name });
-            try items.append(leaf);
+            try items.append(allocator, leaf);
         }
     }
 
@@ -194,16 +189,16 @@ fn handleTcloneList(allocator: std.mem.Allocator) !?[]const u8 {
     }
 
     // Build: printf '%s\n' 'path1' 'path2' ...
-    var parts = std.ArrayList([]const u8).init(allocator);
-    defer parts.deinit();
-    var quotedItems = std.ArrayList([]const u8).init(allocator);
-    defer quotedItems.deinit();
-    try parts.append("printf '%s\\n' ");
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(allocator);
+    var quotedItems: std.ArrayList([]const u8) = .empty;
+    defer quotedItems.deinit(allocator);
+    try parts.append(allocator, "printf '%s\\n' ");
     for (items.items) |p| {
         const q = try quoteSingle(allocator, p);
-        try parts.append(q);
-        try parts.append(" ");
-        try quotedItems.append(q);
+        try parts.append(allocator, q);
+        try parts.append(allocator, " ");
+        try quotedItems.append(allocator, q);
     }
     const cmd = try std.mem.join(allocator, "", parts.items);
     for (quotedItems.items) |q| allocator.free(q);
@@ -213,6 +208,7 @@ fn handleTcloneList(allocator: std.mem.Allocator) !?[]const u8 {
 
 fn buildTcloneCreateCmd(
     allocator: std.mem.Allocator,
+    io: std.Io,
     raw_url: []const u8,
     tmp_base: []const u8,
     provided_suffix: []const u8,
@@ -224,7 +220,7 @@ fn buildTcloneCreateCmd(
     var suffix: []const u8 = provided_suffix;
     var suffix_allocated = false;
     if (suffix.len == 0) {
-        const ts: i64 = @intCast(std.time.timestamp());
+        const ts = std.Io.Clock.real.now(io).toSeconds();
         suffix = try std.fmt.allocPrint(allocator, "{d}", .{ts});
         suffix_allocated = true;
     }
@@ -261,49 +257,49 @@ fn buildTcloneCreateCmd(
     return cmd;
 }
 
-fn handleTcloneCreate(allocator: std.mem.Allocator, args: Args) !?[]const u8 {
+fn handleTcloneCreate(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, args: Args) !?[]const u8 {
     // Get current repo remote URL
-    const url_result = try std.process.Child.run(.{
-        .allocator = allocator,
+    const url_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{ "git", "config", "--get", "remote.origin.url" },
-        .max_output_bytes = 8 * 1024,
+        .stdout_limit = .limited(8 * 1024),
+        .stderr_limit = .limited(8 * 1024),
     });
     defer allocator.free(url_result.stdout);
     defer allocator.free(url_result.stderr);
-    const raw_url = std.mem.trimRight(u8, url_result.stdout, "\n");
+    const raw_url = std.mem.trimEnd(u8, url_result.stdout, "\n");
 
-    const top_result = try std.process.Child.run(.{
-        .allocator = allocator,
+    const top_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{ "git", "rev-parse", "--show-toplevel" },
-        .max_output_bytes = 8 * 1024,
+        .stdout_limit = .limited(8 * 1024),
+        .stderr_limit = .limited(8 * 1024),
     });
     defer allocator.free(top_result.stdout);
     defer allocator.free(top_result.stderr);
-    const top = std.mem.trimRight(u8, top_result.stdout, "\n");
+    const top = std.mem.trimEnd(u8, top_result.stdout, "\n");
 
-    const tmp = try getTmpBasePath(allocator);
+    const tmp = try getTmpBasePath(allocator, environ);
     defer allocator.free(tmp);
     // get current commit hash to start branch from
-    const head_result = try std.process.Child.run(.{
-        .allocator = allocator,
+    const head_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{ "git", "rev-parse", "HEAD" },
-        .max_output_bytes = 128,
+        .stdout_limit = .limited(128),
+        .stderr_limit = .limited(128),
     });
     defer allocator.free(head_result.stdout);
     defer allocator.free(head_result.stderr);
-    const head = std.mem.trimRight(u8, head_result.stdout, "\n");
+    const head = std.mem.trimEnd(u8, head_result.stdout, "\n");
 
-    return try buildTcloneCreateCmd(allocator, raw_url, tmp, args.destination, top, head);
+    return try buildTcloneCreateCmd(allocator, io, raw_url, tmp, args.destination, top, head);
 }
 
 // tclone rm removed – users can `rm` directly
 
-fn handleCdCommand(allocator: std.mem.Allocator, args: Args) !?[]const u8 {
-    var dir = try createOrOpenDir(allocator, args);
-    defer dir.close();
+fn handleCdCommand(allocator: std.mem.Allocator, io: std.Io, args: Args) !?[]const u8 {
+    var dir = try createOrOpenDir(allocator, io, args);
+    defer dir.close(io);
 
-    var candidates = try getCandidates(allocator, dir, args);
-    defer candidates.deinit();
+    var candidates = try getCandidates(allocator, io, dir, args);
+    defer candidates.deinit(allocator);
 
     const filtered = try rank.rankCandidates(allocator, candidates.items, args.destination, true);
     if (filtered.len > 0) {
@@ -317,7 +313,7 @@ fn handleCdCommand(allocator: std.mem.Allocator, args: Args) !?[]const u8 {
 }
 
 fn getOwnerAndPathFromUrl(url: []const u8) ?struct { owner: []const u8, path: []const u8 } {
-    const partsCleaned = std.mem.trimRight(u8, url, "/");
+    const partsCleaned = std.mem.trimEnd(u8, url, "/");
     var parts = std.mem.splitSequence(u8, partsCleaned, "/");
 
     var owner: []const u8 = "";
@@ -396,29 +392,29 @@ test "handle clone" {
 // rawUrl=`git config --get remote.origin.url | awk '{sub(/:/,"/")}1' | awk '{sub(/git@/,"https://")}1' | sed 's/.git$//'`
 // finalUrl="${rawUrl}/compare/${branch}?expand=1"
 
-fn handleOpenPRCommand(allocator: std.mem.Allocator) !?[]const u8 {
+fn handleOpenPRCommand(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
 
     // Execute the first command to get the branch name
-    const branch_result = try std.process.Child.run(.{
-        .allocator = allocator,
+    const branch_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{ "git", "rev-parse", "--abbrev-ref", "HEAD" },
-        .max_output_bytes = 8 * 1024,
+        .stdout_limit = .limited(8 * 1024),
+        .stderr_limit = .limited(8 * 1024),
     });
     defer allocator.free(branch_result.stdout);
     defer allocator.free(branch_result.stderr);
     const branch_output = branch_result.stdout;
-    const branch_name = std.mem.trimRight(u8, branch_output, "\n");
+    const branch_name = std.mem.trimEnd(u8, branch_output, "\n");
 
     // Execute the second command to get the raw URL
-    const url_result = try std.process.Child.run(.{
-        .allocator = allocator,
+    const url_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{ "git", "config", "--get", "remote.origin.url" },
-        .max_output_bytes = 8 * 1024,
+        .stdout_limit = .limited(8 * 1024),
+        .stderr_limit = .limited(8 * 1024),
     });
     defer allocator.free(url_result.stdout);
     defer allocator.free(url_result.stderr);
     const raw_url_output = url_result.stdout;
-    const raw_url = std.mem.trimRight(u8, raw_url_output, "\n");
+    const raw_url = std.mem.trimEnd(u8, raw_url_output, "\n");
 
     const ownerAndPath = getOwnerAndPathFromUrl(raw_url) orelse return null;
     const rawUrl = try std.mem.join(allocator, "/", &[_][]const u8{ "https://github.com", ownerAndPath.owner, ownerAndPath.path });
@@ -438,51 +434,32 @@ fn printDebugInfo(cadidates: []rank.Candidate) void {
     std.debug.print("command:\n cd {s}\n", .{cadidates[0].str});
 }
 
-fn createOrOpenDir(allocator: std.mem.Allocator, args: Args) !std.fs.Dir {
+fn createOrOpenDir(allocator: std.mem.Allocator, io: std.Io, args: Args) !std.Io.Dir {
     const slicePath = &[_][]const u8{ args.homePath, args.srcPath, args.hostPath };
     const result = try std.mem.join(allocator, "/", slicePath);
     defer allocator.free(result);
-    const fileDir = std.fs.cwd().openDir(result, .{}) catch |e|
-        switch (e) {
-            error.FileNotFound => {
-                std.log.info("first run, creating {s}", .{result});
-
-                std.fs.cwd().makeDir(result) catch |err2|
-                    switch (err2) {
-                        error.FileNotFound => {
-                            const absoluteSrcPath = try std.mem.join(allocator, "/", slicePath[0..2]);
-                            try std.fs.cwd().makeDir(absoluteSrcPath);
-
-                            try std.fs.cwd().makeDir(result);
-                        },
-                        else => return err2,
-                    };
-                return try std.fs.cwd().openDir(result, .{});
-            },
-            else => return e,
-        };
-
-    return fileDir;
+    try std.Io.Dir.cwd().createDirPath(io, result);
+    return std.Io.Dir.cwd().openDir(io, result, .{ .iterate = true });
 }
 
-pub fn getCandidates(allocator: std.mem.Allocator, dir: std.fs.Dir, args: Args) !std.ArrayList([]const u8) {
+pub fn getCandidates(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, args: Args) !std.ArrayList([]const u8) {
     var candidates = try std.ArrayList([]const u8).initCapacity(allocator, 50);
 
     var iterator = dir.iterate();
-    while (try iterator.next()) |entry| {
-        if (entry.kind != std.fs.File.Kind.directory) {
+    while (try iterator.next(io)) |entry| {
+        if (entry.kind != std.Io.File.Kind.directory) {
             continue;
         }
         const newPath = try std.mem.join(allocator, "/", &[_][]const u8{ args.homePath, args.srcPath, args.hostPath, entry.name });
-        var entryDir = try std.fs.openDirAbsolute(newPath, .{});
-        defer entryDir.close();
+        var entryDir = try std.Io.Dir.openDirAbsolute(io, newPath, .{ .iterate = true });
+        defer entryDir.close(io);
         var entryIterator = entryDir.iterate();
-        while (try entryIterator.next()) |subEntry| {
-            if (subEntry.kind != std.fs.File.Kind.directory) {
+        while (try entryIterator.next(io)) |subEntry| {
+            if (subEntry.kind != std.Io.File.Kind.directory) {
                 continue;
             }
             const subPath = try std.mem.join(allocator, "/", &[_][]const u8{ args.homePath, args.srcPath, args.hostPath, entry.name, subEntry.name });
-            try candidates.append(subPath);
+            try candidates.append(allocator, subPath);
         }
     }
 
@@ -490,9 +467,9 @@ pub fn getCandidates(allocator: std.mem.Allocator, dir: std.fs.Dir, args: Args) 
 }
 
 test "simple test" {
-    var list = std.ArrayList(i32).init(std.testing.allocator);
-    defer list.deinit(); // try commenting this out and see if zig detects the memory leak!
-    try list.append(42);
+    var list: std.ArrayList(i32) = .empty;
+    defer list.deinit(std.testing.allocator);
+    try list.append(std.testing.allocator, 42);
     try std.testing.expectEqual(@as(i32, 42), list.pop());
 }
 
@@ -500,7 +477,7 @@ test "buildTcloneCreateCmd builds expected command with provided suffix" {
     const alloc = std.testing.allocator;
     const tmp_base = "/tmp";
     const raw_url = "git@github.com:cameron-p-m/sample.git";
-    const out = try buildTcloneCreateCmd(alloc, raw_url, tmp_base, "x", "/tmp/local-repo", "abc123");
+    const out = try buildTcloneCreateCmd(alloc, std.testing.io, raw_url, tmp_base, "x", "/tmp/local-repo", "abc123");
     defer alloc.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "git clone --shared --no-checkout '/tmp/local-repo' '/tmp/d-tclone-cameron-p-m/sample-x'") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "git remote set-url origin 'git@github.com:cameron-p-m/sample.git'") != null);
