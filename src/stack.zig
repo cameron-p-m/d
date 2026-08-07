@@ -363,8 +363,12 @@ pub fn create(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8, messag
     const head_result = try runGitChecked(allocator, io, cwd, &.{ "rev-parse", "HEAD" });
     const parent_sha = std.mem.trimEnd(u8, head_result.stdout, "\n");
 
-    _ = try runGitChecked(allocator, io, cwd, &.{ "switch", "-c", branch_name });
-    _ = try runGitChecked(allocator, io, cwd, &.{ "commit", "-m", message });
+    // core.hooksPath=/dev/null disables all hooks, not just the ones
+    // --no-verify covers: hook managers like husky install shims for
+    // post-checkout/prepare-commit-msg/post-commit that cost ~200ms each
+    // even when they do nothing.
+    _ = try runGitChecked(allocator, io, cwd, &.{ "-c", "core.hooksPath=/dev/null", "switch", "-c", branch_name });
+    _ = try runGitChecked(allocator, io, cwd, &.{ "-c", "core.hooksPath=/dev/null", "commit", "-m", message });
 
     const new_branch = StackBranch{ .branch = branch_name, .base = parent_sha };
     if (target_stack) |existing| {
@@ -646,6 +650,30 @@ test "create starts a new stack from trunk" {
     try std.testing.expectEqual(@as(usize, 1), state.stacks[0].branches.len);
     try std.testing.expectEqualStrings("hello-world", state.stacks[0].branches[0].branch);
     try std.testing.expectEqualStrings(trunk_sha, state.stacks[0].branches[0].base);
+}
+
+test "create skips all git hooks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    try setupRepo(allocator, repo);
+
+    for ([_][]const u8{ "pre-commit", "post-checkout", "prepare-commit-msg", "commit-msg", "post-commit" }) |hook| {
+        const path = try std.Io.Dir.path.join(allocator, &.{ repo, ".git", "hooks", hook });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = "#!/bin/sh\nexit 1\n" });
+        const chmod = try std.process.run(allocator, std.testing.io, .{
+            .argv = &.{ "chmod", "+x", path },
+        });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, chmod.term);
+    }
+
+    try addFile(allocator, repo, "feature.txt", "one\n");
+    const name = try create(allocator, std.testing.io, repo, "hooks skipped");
+    try std.testing.expectEqualStrings("hooks-skipped", name);
+    try std.testing.expectEqualStrings("hooks-skipped", try currentBranch(allocator, repo));
 }
 
 test "create appends to top of stack" {
