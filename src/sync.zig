@@ -318,7 +318,7 @@ const TrunkUpdate = struct {
 // Scoped via `git -c` so no user ssh or git config is ever modified. Returns
 // null (plain fetch) for non-SSH remotes or when the user has their own ssh
 // command configured.
-fn sshFetchConfig(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, cwd: ?[]const u8, origin_url: []const u8) !?[]const u8 {
+pub fn sshFetchConfig(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, cwd: ?[]const u8, origin_url: []const u8) !?[]const u8 {
     if (std.mem.startsWith(u8, origin_url, "http")) return null;
     if (!std.mem.startsWith(u8, origin_url, "ssh://") and std.mem.indexOfScalar(u8, origin_url, '@') == null) return null;
     if (environ.containsConstant("GIT_SSH_COMMAND") or environ.containsConstant("GIT_SSH")) return null;

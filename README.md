@@ -10,8 +10,14 @@ commands:
   cd <target>      navigate
   clone <target>   clone repo
   open pr          open pr on github
+  push             push current branch (--no-verify) and open pr
   tclone [-name <name>]  create a temp working clone (optional name for branch/dir)
   tclone list        list all temp working dirs (paths)
+  create -am <message>   create a stacked branch and commit all changes
+  squash           squash current branch commits into one and restack children
+  submit           push current branch to origin (hooks skipped, lease-protected force)
+  sync             fetch + fast-forward trunk and restack all stack branches
+  continue         resume a sync restack after resolving conflicts
 options:
   -v      verbose output
 ```

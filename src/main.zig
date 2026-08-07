@@ -3,6 +3,7 @@ const output = @import("output.zig");
 const rank = @import("rank.zig");
 const stack = @import("stack.zig");
 const squash = @import("squash.zig");
+const submit = @import("submit.zig");
 const sync = @import("sync.zig");
 
 const HOME = "HOME";
@@ -14,10 +15,12 @@ const help: []const u8 =
     \\  cd <target>      navigate
     \\  clone <target>   clone repo
     \\  open pr          open pr on github
+    \\  push             push current branch (--no-verify) and open pr
     \\  tclone [-name <name>]  create a temp working clone (optional name for branch/dir)
     \\  tclone list        list all temp working dirs (paths)
     \\  create -am <message>   create a stacked branch and commit all changes
     \\  squash           squash current branch commits into one and restack children
+    \\  submit           push current branch to origin (hooks skipped, lease-protected force)
     \\  sync             fetch + fast-forward trunk and restack all stack branches
     \\  continue         resume a sync restack after resolving conflicts
     \\options:
@@ -29,6 +32,7 @@ const Command = enum {
     cd,
     clone,
     open,
+    push,
     tclone,
     tclone_list,
 };
@@ -50,6 +54,9 @@ pub fn main(init: std.process.Init) !void {
         }
         if (std.mem.eql(u8, argv[1], "squash")) {
             return squash.run(allocator, io) catch std.process.exit(1);
+        }
+        if (std.mem.eql(u8, argv[1], "submit")) {
+            return submit.run(allocator, io, init.minimal.environ) catch std.process.exit(1);
         }
         if (std.mem.eql(u8, argv[1], "sync")) {
             return sync.run(allocator, io, init.minimal.environ) catch std.process.exit(1);
@@ -73,6 +80,7 @@ pub fn main(init: std.process.Init) !void {
         .cd => try handleCdCommand(allocator, io, args),
         .clone => try handleCloneCommand(allocator, args),
         .open => try handleOpenPRCommand(allocator, io),
+        .push => try handlePushCommand(allocator, io),
         .tclone => try handleTcloneCreate(allocator, io, init.environ_map, args),
         .tclone_list => try handleTcloneList(allocator, io, init.environ_map),
     } orelse {
@@ -132,6 +140,9 @@ fn parseArgs(argv: []const [:0]const u8, environ: *const std.process.Environ.Map
                 if (effective_len < 3) return ErrorD.InvalidArgs;
                 if (!std.mem.eql(u8, argv[2], "pr")) return ErrorD.InvalidArgs;
                 destination = argv[2];
+            },
+            .push => {
+                if (effective_len != 2) return ErrorD.InvalidArgs;
             },
             .tclone, .tclone_list => unreachable, // handled above
         }
@@ -395,9 +406,7 @@ test "handle clone" {
 // rawUrl=`git config --get remote.origin.url | awk '{sub(/:/,"/")}1' | awk '{sub(/git@/,"https://")}1' | sed 's/.git$//'`
 // finalUrl="${rawUrl}/compare/${branch}?expand=1"
 
-fn handleOpenPRCommand(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
-
-    // Execute the first command to get the branch name
+fn currentBranch(allocator: std.mem.Allocator, io: std.Io) ![]const u8 {
     const branch_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{ "git", "rev-parse", "--abbrev-ref", "HEAD" },
         .stdout_limit = .limited(8 * 1024),
@@ -405,10 +414,11 @@ fn handleOpenPRCommand(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
     });
     defer allocator.free(branch_result.stdout);
     defer allocator.free(branch_result.stderr);
-    const branch_output = branch_result.stdout;
-    const branch_name = std.mem.trimEnd(u8, branch_output, "\n");
+    const branch_name = std.mem.trimEnd(u8, branch_result.stdout, "\n");
+    return try allocator.dupe(u8, branch_name);
+}
 
-    // Execute the second command to get the raw URL
+fn openPrShellCommand(allocator: std.mem.Allocator, io: std.Io, branch_name: []const u8) !?[]const u8 {
     const url_result = try std.process.run(allocator, io, .{
         .argv = &[_][]const u8{ "git", "config", "--get", "remote.origin.url" },
         .stdout_limit = .limited(8 * 1024),
@@ -416,16 +426,34 @@ fn handleOpenPRCommand(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
     });
     defer allocator.free(url_result.stdout);
     defer allocator.free(url_result.stderr);
-    const raw_url_output = url_result.stdout;
-    const raw_url = std.mem.trimEnd(u8, raw_url_output, "\n");
+    const raw_url = std.mem.trimEnd(u8, url_result.stdout, "\n");
 
     const ownerAndPath = getOwnerAndPathFromUrl(raw_url) orelse return null;
     const rawUrl = try std.mem.join(allocator, "/", &[_][]const u8{ "https://github.com", ownerAndPath.owner, ownerAndPath.path });
+    defer allocator.free(rawUrl);
 
-    // const final_url = try allocator.alloc(u8, raw_url.len + compare_str.len + branch_name.len + expand_str.len);
-    const final_url = try std.mem.join(allocator, "", &[_][]const u8{ "open \"", rawUrl, "/compare/", branch_name, "?expand=1\"" });
+    return try std.mem.join(allocator, "", &[_][]const u8{ "open \"", rawUrl, "/compare/", branch_name, "?expand=1\"" });
+}
 
-    return final_url;
+fn handleOpenPRCommand(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
+    const branch_name = try currentBranch(allocator, io);
+    defer allocator.free(branch_name);
+    return openPrShellCommand(allocator, io, branch_name);
+}
+
+fn handlePushCommand(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
+    const branch_name = try currentBranch(allocator, io);
+    defer allocator.free(branch_name);
+
+    const open_cmd = try openPrShellCommand(allocator, io, branch_name) orelse return null;
+    defer allocator.free(open_cmd);
+
+    return try std.mem.join(allocator, "", &[_][]const u8{
+        "git push origin ",
+        branch_name,
+        " --no-verify && ",
+        open_cmd,
+    });
 }
 
 fn printDebugInfo(cadidates: []rank.Candidate) void {
@@ -506,5 +534,6 @@ test "buildTcloneDeleteCmd builds rm command relative under tmp" {
 test {
     _ = @import("stack.zig");
     _ = @import("squash.zig");
+    _ = @import("submit.zig");
     _ = @import("sync.zig");
 }
