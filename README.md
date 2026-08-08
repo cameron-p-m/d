@@ -41,8 +41,15 @@ then verify it with:
 zig version
 zig build test
 zig build fmt
-zig build --release=small
+zig build --release=[small/fast]
 ```
+
+you can build debug with timings for each method
+```
+zig build
+```
+
+This will print the timing of each command.
 
 Use `zig build run -- <args>` to run from source. The default build is Debug;
 `--release=small` produces the compact binary used for installation.

@@ -43,9 +43,6 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const io = init.io;
     const argv = try init.minimal.args.toSlice(allocator);
-    if (init.environ_map.get("D_TIMING")) |v| {
-        if (v.len > 0 and !std.mem.eql(u8, v, "0")) stack.timing_enabled = true;
-    }
     if (argv.len >= 2) {
         if (std.mem.eql(u8, argv[1], "create")) {
             return stack.runCreate(allocator, io, argv[2..]);
@@ -267,20 +264,12 @@ fn buildTcloneCreateCmd(
 
 fn handleTcloneCreate(allocator: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, args: Args) !?[]const u8 {
     // Get current repo remote URL
-    const url_result = try std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "git", "config", "--get", "remote.origin.url" },
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    });
+    const url_result = try stack.runGit(allocator, io, null, &.{ "config", "--get", "remote.origin.url" });
     defer allocator.free(url_result.stdout);
     defer allocator.free(url_result.stderr);
     const raw_url = std.mem.trimEnd(u8, url_result.stdout, "\n");
 
-    const top_result = try std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "git", "rev-parse", "--show-toplevel" },
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    });
+    const top_result = try stack.runGit(allocator, io, null, &.{ "rev-parse", "--show-toplevel" });
     defer allocator.free(top_result.stdout);
     defer allocator.free(top_result.stderr);
     const top = std.mem.trimEnd(u8, top_result.stdout, "\n");
@@ -288,11 +277,7 @@ fn handleTcloneCreate(allocator: std.mem.Allocator, io: std.Io, environ: *const 
     const tmp = try getTmpBasePath(allocator, environ);
     defer allocator.free(tmp);
     // get current commit hash to start branch from
-    const head_result = try std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "git", "rev-parse", "HEAD" },
-        .stdout_limit = .limited(128),
-        .stderr_limit = .limited(128),
-    });
+    const head_result = try stack.runGit(allocator, io, null, &.{ "rev-parse", "HEAD" });
     defer allocator.free(head_result.stdout);
     defer allocator.free(head_result.stderr);
     const head = std.mem.trimEnd(u8, head_result.stdout, "\n");
@@ -401,11 +386,7 @@ test "handle clone" {
 // finalUrl="${rawUrl}/compare/${branch}?expand=1"
 
 fn currentBranch(allocator: std.mem.Allocator, io: std.Io) ![]const u8 {
-    const branch_result = try std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "git", "rev-parse", "--abbrev-ref", "HEAD" },
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    });
+    const branch_result = try stack.runGit(allocator, io, null, &.{ "rev-parse", "--abbrev-ref", "HEAD" });
     defer allocator.free(branch_result.stdout);
     defer allocator.free(branch_result.stderr);
     const branch_name = std.mem.trimEnd(u8, branch_result.stdout, "\n");
@@ -413,11 +394,7 @@ fn currentBranch(allocator: std.mem.Allocator, io: std.Io) ![]const u8 {
 }
 
 fn openPrShellCommand(allocator: std.mem.Allocator, io: std.Io, branch_name: []const u8) !?[]const u8 {
-    const url_result = try std.process.run(allocator, io, .{
-        .argv = &[_][]const u8{ "git", "config", "--get", "remote.origin.url" },
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    });
+    const url_result = try stack.runGit(allocator, io, null, &.{ "config", "--get", "remote.origin.url" });
     defer allocator.free(url_result.stdout);
     defer allocator.free(url_result.stderr);
     const raw_url = std.mem.trimEnd(u8, url_result.stdout, "\n");

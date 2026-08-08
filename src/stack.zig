@@ -1,5 +1,6 @@
 const std = @import("std");
 const output = @import("output.zig");
+const timing = @import("timing.zig");
 
 // Allocation note: readState/create/writeState are designed for arena
 // allocators (matching main.zig); intermediate allocations are not freed.
@@ -10,27 +11,20 @@ pub const GitResult = struct {
     exit_code: u8,
 };
 
-/// Set from main when D_TIMING=1; prints per-git-command wall time to stderr.
-pub var timing_enabled: bool = false;
-
 pub fn runGit(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8, args: []const []const u8) !GitResult {
     const argv = try allocator.alloc([]const u8, args.len + 1);
     defer allocator.free(argv);
     argv[0] = "git";
     @memcpy(argv[1..], args);
 
-    const start = std.Io.Clock.real.now(io);
+    const span = timing.start(io);
     const result = try std.process.run(allocator, io, .{
         .argv = argv,
         .cwd = if (cwd) |path| .{ .path = path } else .inherit,
         .stdout_limit = .limited(10 * 1024 * 1024),
         .stderr_limit = .limited(10 * 1024 * 1024),
     });
-    if (timing_enabled) {
-        const elapsed_ns = std.Io.Clock.real.now(io).nanoseconds - start.nanoseconds;
-        const joined = std.mem.join(allocator, " ", args) catch args[0];
-        std.debug.print("[timing] {d: >8.1}ms  git {s}\n", .{ @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms, joined });
-    }
+    span.endArgs(io, allocator, "git", args);
     const exit_code: u8 = switch (result.term) {
         .exited => |code| code,
         else => 255,
