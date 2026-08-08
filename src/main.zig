@@ -15,7 +15,6 @@ const help: []const u8 =
     \\  cd <target>      navigate
     \\  clone <target>   clone repo
     \\  open pr          open pr on github
-    \\  push             push current branch (--no-verify) and open pr
     \\  tclone [-name <name>]  create a temp working clone (optional name for branch/dir)
     \\  tclone list        list all temp working dirs (paths)
     \\  create -am <message>   create a stacked branch and commit all changes
@@ -32,7 +31,6 @@ const Command = enum {
     cd,
     clone,
     open,
-    push,
     tclone,
     tclone_list,
 };
@@ -80,7 +78,6 @@ pub fn main(init: std.process.Init) !void {
         .cd => try handleCdCommand(allocator, io, args),
         .clone => try handleCloneCommand(allocator, args),
         .open => try handleOpenPRCommand(allocator, io),
-        .push => try handlePushCommand(allocator, io),
         .tclone => try handleTcloneCreate(allocator, io, init.environ_map, args),
         .tclone_list => try handleTcloneList(allocator, io, init.environ_map),
     } orelse {
@@ -140,9 +137,6 @@ fn parseArgs(argv: []const [:0]const u8, environ: *const std.process.Environ.Map
                 if (effective_len < 3) return ErrorD.InvalidArgs;
                 if (!std.mem.eql(u8, argv[2], "pr")) return ErrorD.InvalidArgs;
                 destination = argv[2];
-            },
-            .push => {
-                if (effective_len != 2) return ErrorD.InvalidArgs;
             },
             .tclone, .tclone_list => unreachable, // handled above
         }
@@ -439,21 +433,6 @@ fn handleOpenPRCommand(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
     const branch_name = try currentBranch(allocator, io);
     defer allocator.free(branch_name);
     return openPrShellCommand(allocator, io, branch_name);
-}
-
-fn handlePushCommand(allocator: std.mem.Allocator, io: std.Io) !?[]const u8 {
-    const branch_name = try currentBranch(allocator, io);
-    defer allocator.free(branch_name);
-
-    const open_cmd = try openPrShellCommand(allocator, io, branch_name) orelse return null;
-    defer allocator.free(open_cmd);
-
-    return try std.mem.join(allocator, "", &[_][]const u8{
-        "git push origin ",
-        branch_name,
-        " --no-verify && ",
-        open_cmd,
-    });
 }
 
 fn printDebugInfo(cadidates: []rank.Candidate) void {
