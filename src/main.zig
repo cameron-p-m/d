@@ -5,6 +5,7 @@ const stack = @import("stack.zig");
 const squash = @import("squash.zig");
 const submit = @import("submit.zig");
 const sync = @import("sync.zig");
+const timing = @import("timing.zig");
 
 const HOME = "HOME";
 
@@ -39,33 +40,44 @@ const Args = struct { cmd: Command, homePath: []const u8, srcPath: []const u8, h
 
 const TC_PREFIX = "d-tclone-";
 
+fn exitWithFailure(io: std.Io, allocator: std.mem.Allocator, argv: []const []const u8, span: timing.Span) noreturn {
+    timing.endCommand(span, io, allocator, argv);
+    std.process.exit(1);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const io = init.io;
     const argv = try init.minimal.args.toSlice(allocator);
-    if (argv.len >= 2) {
-        if (std.mem.eql(u8, argv[1], "create")) {
-            return stack.runCreate(allocator, io, argv[2..]);
-        }
-        if (std.mem.eql(u8, argv[1], "squash")) {
-            return squash.run(allocator, io) catch std.process.exit(1);
-        }
-        if (std.mem.eql(u8, argv[1], "submit")) {
-            return submit.run(allocator, io, init.minimal.environ) catch std.process.exit(1);
-        }
-        if (std.mem.eql(u8, argv[1], "sync")) {
-            return sync.run(allocator, io, init.minimal.environ) catch std.process.exit(1);
-        }
-        if (std.mem.eql(u8, argv[1], "continue")) {
-            return sync.runContinue(allocator, io) catch std.process.exit(1);
-        }
+    if (argv.len < 2) {
+        std.debug.print(help, .{});
+        std.process.exit(1);
+    }
+
+    const span = timing.start(io);
+    defer timing.endCommand(span, io, allocator, argv);
+
+    if (std.mem.eql(u8, argv[1], "create")) {
+        return stack.runCreate(allocator, io, argv[2..]) catch exitWithFailure(io, allocator, argv, span);
+    }
+    if (std.mem.eql(u8, argv[1], "squash")) {
+        return squash.run(allocator, io) catch exitWithFailure(io, allocator, argv, span);
+    }
+    if (std.mem.eql(u8, argv[1], "submit")) {
+        return submit.run(allocator, io, init.minimal.environ) catch exitWithFailure(io, allocator, argv, span);
+    }
+    if (std.mem.eql(u8, argv[1], "sync")) {
+        return sync.run(allocator, io, init.minimal.environ) catch exitWithFailure(io, allocator, argv, span);
+    }
+    if (std.mem.eql(u8, argv[1], "continue")) {
+        return sync.runContinue(allocator, io) catch exitWithFailure(io, allocator, argv, span);
     }
 
     const args = parseArgs(argv, init.environ_map) catch |e| {
         switch (e) {
             error.InvalidArgs => {
                 std.debug.print(help, .{});
-                std.process.exit(1);
+                exitWithFailure(io, allocator, argv, span);
             },
             else => return e,
         }
@@ -79,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
         .tclone_list => try handleTcloneList(allocator, io, init.environ_map),
     } orelse {
         std.debug.print("no match found\n", .{});
-        std.process.exit(1);
+        exitWithFailure(io, allocator, argv, span);
     };
 
     try output.write(io, command);
@@ -492,4 +504,5 @@ test {
     _ = @import("squash.zig");
     _ = @import("submit.zig");
     _ = @import("sync.zig");
+    _ = @import("tripwire.zig");
 }

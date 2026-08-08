@@ -1,6 +1,7 @@
 const std = @import("std");
 const output = @import("output.zig");
 const stack = @import("stack.zig");
+const tripwire = @import("tripwire.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ) !void {
     return sync(allocator, io, environ, null);
@@ -734,6 +735,12 @@ fn expectNoLock(allocator: std.mem.Allocator, work: []const u8) !void {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, try lockPath(allocator, work), .{}));
 }
 
+const test_ctx_tw = tripwire.module(enum {
+    after_arena,
+    after_tmp,
+    real_path,
+}, anyerror);
+
 const TestContext = struct {
     arena: std.heap.ArenaAllocator,
     tmp: std.testing.TmpDir,
@@ -742,8 +749,15 @@ const TestContext = struct {
     fn init() !TestContext {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         errdefer arena.deinit();
+
+        try test_ctx_tw.check(.after_arena);
+
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
+
+        try test_ctx_tw.check(.after_tmp);
+
+        try test_ctx_tw.check(.real_path);
         const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena.allocator());
         return .{ .arena = arena, .tmp = tmp, .root = root };
     }
@@ -753,6 +767,24 @@ const TestContext = struct {
         self.arena.deinit();
     }
 };
+
+test "TestContext.init errdefer: after_arena" {
+    test_ctx_tw.errorAlways(.after_arena, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, TestContext.init());
+    try test_ctx_tw.end(.reset);
+}
+
+test "TestContext.init errdefer: after_tmp" {
+    test_ctx_tw.errorAlways(.after_tmp, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, TestContext.init());
+    try test_ctx_tw.end(.reset);
+}
+
+test "TestContext.init errdefer: real_path" {
+    test_ctx_tw.errorAlways(.real_path, error.OutOfMemory);
+    try std.testing.expectError(error.OutOfMemory, TestContext.init());
+    try test_ctx_tw.end(.reset);
+}
 
 test "sync: remote trunk advanced restacks two branches" {
     var ctx = try TestContext.init();

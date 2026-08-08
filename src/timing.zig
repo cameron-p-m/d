@@ -46,3 +46,30 @@ pub fn start(io: std.Io) callconv(callingConvention()) Span {
     if (comptime !enabled) return .{};
     return .{ .start = std.Io.Clock.real.now(io) };
 }
+
+/// Wall-clock total for a top-level `d` invocation (argv[0] is the binary name).
+pub fn endCommand(self: Span, io: std.Io, allocator: std.mem.Allocator, argv: []const []const u8) callconv(callingConvention()) void {
+    if (comptime !enabled) return;
+    if (argv.len < 2) {
+        self.end(io, "d");
+        return;
+    }
+    if (argv.len >= 3 and std.mem.eql(u8, argv[1], "tclone") and std.mem.eql(u8, argv[2], "list")) {
+        self.end(io, "d tclone list");
+        return;
+    }
+    if (argv.len >= 3 and std.mem.eql(u8, argv[1], "open") and std.mem.eql(u8, argv[2], "pr")) {
+        self.end(io, "d open pr");
+        return;
+    }
+    self.endArgs(io, allocator, "d", argv[1..@min(argv.len, 2)]);
+}
+
+test "endCommand labels" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const span = start(io);
+    endCommand(span, io, alloc, &.{ "d", "sync" });
+    endCommand(span, io, alloc, &.{ "d", "tclone", "list" });
+    endCommand(span, io, alloc, &.{ "d", "open", "pr" });
+}

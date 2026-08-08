@@ -418,9 +418,9 @@ pub fn create(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8, messag
 pub fn runCreate(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
     if (args.len != 2 or !std.mem.eql(u8, args[0], "-am")) {
         std.debug.print("usage: d create -am <message>\n", .{});
-        std.process.exit(1);
+        return error.InvalidArgs;
     }
-    const branch_name = create(allocator, io, null, args[1]) catch std.process.exit(1);
+    const branch_name = try create(allocator, io, null, args[1]);
     try output.print(io, "{s}\n", .{branch_name});
 }
 
