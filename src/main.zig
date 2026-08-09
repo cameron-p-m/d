@@ -1,4 +1,5 @@
 const std = @import("std");
+const daemon = @import("daemon.zig");
 const output = @import("output.zig");
 const rank = @import("rank.zig");
 const stack = @import("stack.zig");
@@ -71,6 +72,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, argv[1], "continue")) {
         return sync.runContinue(allocator, io) catch exitWithFailure(io, allocator, argv, span);
+    }
+    // Internal: the ref-lookup daemon that sync spawns on demand.
+    if (std.mem.eql(u8, argv[1], "_daemon")) {
+        return daemon.runServer(allocator, io, init.minimal.environ) catch std.process.exit(1);
     }
 
     const args = parseArgs(argv, init.environ_map) catch |e| {
@@ -500,6 +505,9 @@ test "buildTcloneDeleteCmd builds rm command relative under tmp" {
 }
 
 test {
+    _ = @import("daemon.zig");
+    _ = @import("github.zig");
+    _ = @import("refsession.zig");
     _ = @import("stack.zig");
     _ = @import("squash.zig");
     _ = @import("submit.zig");

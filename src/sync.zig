@@ -1,4 +1,6 @@
 const std = @import("std");
+const daemon = @import("daemon.zig");
+const github = @import("github.zig");
 const output = @import("output.zig");
 const stack = @import("stack.zig");
 const tripwire = @import("tripwire.zig");
@@ -346,12 +348,26 @@ fn updateTrunk(allocator: std.mem.Allocator, io: std.Io, environ: std.process.En
     const origin = try stack.runGit(allocator, io, cwd, &.{ "remote", "get-url", "origin" });
     if (origin.exit_code == 0) {
         const origin_url = std.mem.trimEnd(u8, origin.stdout, "\n");
-        if (try sshFetchConfig(allocator, io, environ, cwd, origin_url)) |ssh_config| {
-            _ = try gitChecked(allocator, io, cwd, &.{ "-c", ssh_config, "fetch", "origin", trunk });
-        } else {
-            _ = try gitChecked(allocator, io, cwd, &.{ "fetch", "origin", trunk });
+        // Cheapest source of "did the trunk move" wins: the daemon's warm
+        // upload-pack session (~1 network round trip), else one HTTPS API
+        // request when a gh token exists (~3), else nothing. An unchanged
+        // trunk then needs no fetch at all. Moved or all-failed -> real
+        // fetch (the objects are needed anyway, and FETCH_HEAD stays
+        // authoritative).
+        const api_sha: ?[]const u8 = blk: {
+            const repo = github.parseRemote(origin_url) orelse break :blk null;
+            const owner_repo = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ repo.owner, repo.name });
+            if (daemon.queryBranchSha(allocator, io, environ, owner_repo, trunk)) |sha| break :blk sha;
+            break :blk github.remoteBranchSha(allocator, io, environ, origin_url, trunk);
+        };
+        if (api_sha == null or !std.mem.eql(u8, api_sha.?, local_tip)) {
+            if (try sshFetchConfig(allocator, io, environ, cwd, origin_url)) |ssh_config| {
+                _ = try gitChecked(allocator, io, cwd, &.{ "-c", ssh_config, "fetch", "origin", trunk });
+            } else {
+                _ = try gitChecked(allocator, io, cwd, &.{ "fetch", "origin", trunk });
+            }
+            remote_tip = try gitOut(allocator, io, cwd, &.{ "rev-parse", "FETCH_HEAD" });
         }
-        remote_tip = try gitOut(allocator, io, cwd, &.{ "rev-parse", "FETCH_HEAD" });
     }
 
     if (std.mem.eql(u8, remote_tip, local_tip)) {

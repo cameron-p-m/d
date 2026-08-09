@@ -51,6 +51,17 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
         return error.DetachedHead;
     }
 
+    // Squash never touches the worktree or index (it is pure ref/object
+    // rewriting below), so untracked files are harmless; only tracked
+    // changes (staged or unstaged) would make the result confusing.
+    // Skipping untracked enumeration also avoids the slowest part of
+    // `status` on large repos.
+    const status_result = try runGitChecked(allocator, io, cwd, &.{ "status", "--porcelain", "-uno" });
+    if (std.mem.trim(u8, status_result.stdout, " \t\r\n").len != 0) {
+        std.debug.print("error: uncommitted changes\n", .{});
+        return error.UncommittedChanges;
+    }
+
     const state = try stack.readState(allocator, io, git_dir);
 
     var target_stack: ?*stack.Stack = null;
@@ -64,23 +75,43 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
             }
         }
     }
-    const target = target_stack orelse {
-        std.debug.print("error: not on a stack branch\n", .{});
-        return error.NotOnStackBranch;
+
+    const SquashCtx = struct {
+        parent: []const u8,
+        children: []const stack.StackBranch,
+        check_restacked: bool,
     };
 
-    // Squash never touches the worktree or index (it is pure ref/object
-    // rewriting below), so untracked files are harmless; only tracked
-    // changes (staged or unstaged) would make the result confusing.
-    // Skipping untracked enumeration also avoids the slowest part of
-    // `status` on large repos.
-    const status_result = try runGitChecked(allocator, io, cwd, &.{ "status", "--porcelain", "-uno" });
-    if (std.mem.trim(u8, status_result.stdout, " \t\r\n").len != 0) {
-        std.debug.print("error: uncommitted changes\n", .{});
-        return error.UncommittedChanges;
-    }
+    const squash_ctx: SquashCtx = if (target_stack) |target| .{
+        .parent = if (branch_index == 0) target.trunk.branch else target.branches[branch_index - 1].branch,
+        .children = target.branches[branch_index + 1 ..],
+        .check_restacked = true,
+    } else blk: {
+        const parent: []const u8 = parent: {
+            if (try stack.defaultBranch(allocator, io, cwd)) |trunk| {
+                if (std.mem.eql(u8, current_branch, trunk)) {
+                    std.debug.print("error: not on a stack branch\n", .{});
+                    return error.NotOnStackBranch;
+                }
+                break :parent trunk;
+            }
+            const upstream = try stack.runGit(allocator, io, cwd, &.{ "rev-parse", "--abbrev-ref", "@{upstream}" });
+            if (upstream.exit_code != 0) {
+                std.debug.print("error: not on a stack branch\n", .{});
+                return error.NotOnStackBranch;
+            }
+            break :parent std.mem.trimEnd(u8, upstream.stdout, "\n");
+        };
+        break :blk .{
+            .parent = parent,
+            .children = &.{},
+            .check_restacked = false,
+        };
+    };
+    const parent = squash_ctx.parent;
+    const children = squash_ctx.children;
+    const check_restacked = squash_ctx.check_restacked;
 
-    const parent = if (branch_index == 0) target.trunk.branch else target.branches[branch_index - 1].branch;
     const tips_result = try runGitChecked(allocator, io, cwd, &.{ "rev-parse", "HEAD", parent });
     var tips_lines = std.mem.tokenizeScalar(u8, tips_result.stdout, '\n');
     const old_tip = tips_lines.next() orelse return error.GitCommandFailed;
@@ -88,7 +119,7 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
 
     const merge_base_result = try runGitChecked(allocator, io, cwd, &.{ "merge-base", "HEAD", parent_tip });
     const base = std.mem.trimEnd(u8, merge_base_result.stdout, "\n");
-    if (!std.mem.eql(u8, base, parent_tip)) {
+    if (check_restacked and !std.mem.eql(u8, base, parent_tip)) {
         std.debug.print("error: branch is not restacked on its parent; run sync first\n", .{});
         return error.NotRestacked;
     }
@@ -122,7 +153,6 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
     // the whole child chain in memory (no checkouts); --ref-action=print
     // makes it report `update <ref> <new> <old>` lines instead of updating
     // refs itself, keeping all mutations at the end of this function.
-    const children = target.branches[branch_index + 1 ..];
     const child_new_tips = try allocator.alloc([]const u8, children.len);
     if (children.len > 0) {
         const not_old_tip = try std.fmt.allocPrint(allocator, "^{s}", .{old_tip});
@@ -153,10 +183,13 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
         _ = try runGitChecked(allocator, io, cwd, &.{ "update-ref", child_ref, child_new_tips[i] });
     }
 
-    for (children, 0..) |*child, i| {
-        child.base = if (i == 0) new_tip else child_new_tips[i - 1];
+    if (target_stack) |target| {
+        const stack_children = target.branches[branch_index + 1 ..];
+        for (stack_children, 0..) |*child, i| {
+            child.base = if (i == 0) new_tip else child_new_tips[i - 1];
+        }
+        try stack.writeState(allocator, io, git_dir, state);
     }
-    try stack.writeState(allocator, io, git_dir, state);
 
     const short_result = try runGitChecked(allocator, io, cwd, &.{ "rev-parse", "--short", new_tip });
     const short_sha = std.mem.trimEnd(u8, short_result.stdout, "\n");
@@ -350,6 +383,41 @@ test "squash: dirty worktree errors and leaves branches untouched" {
 
     try std.testing.expectEqualStrings(tip_before, try revParse(allocator, std.testing.io, repo, "b1"));
     try std.testing.expectEqualStrings(trunk_sha, try revParse(allocator, std.testing.io, repo, "main"));
+}
+
+test "squash: non-stack feature branch squashes against default branch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    const remote = try std.Io.Dir.path.join(allocator, &.{ root, "remote.git" });
+    const repo = try std.Io.Dir.path.join(allocator, &.{ root, "work" });
+    _ = try runGitChecked(allocator, std.testing.io, root, &.{ "init", "--bare", "-b", "main", remote });
+    _ = try runGitChecked(allocator, std.testing.io, root, &.{ "clone", remote, repo });
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "config", "user.email", "test@example.com" });
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "config", "user.name", "Test" });
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "config", "commit.gpgsign", "false" });
+    try commitFile(allocator, repo, "README.md", "init\n", "initial");
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "push", "-u", "origin", "main" });
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "remote", "set-head", "origin", "main" });
+
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "switch", "-c", "feature" });
+    const first_message = "feature first\n\nwith body";
+    try commitFile(allocator, repo, "f1.txt", "one\n", first_message);
+    try commitFile(allocator, repo, "f2.txt", "two\n", "feature second");
+    const trunk_sha = try revParse(allocator, std.testing.io, repo, "main");
+    const diff_before = try runGitChecked(allocator, std.testing.io, repo, &.{ "diff", "main", "feature" });
+
+    try squash(allocator, std.testing.io, repo);
+
+    try std.testing.expectEqual(@as(usize, 1), try commitCountBetween(allocator, repo, "main", "feature"));
+    try std.testing.expectEqualStrings(first_message, try fullMessage(allocator, repo, "feature"));
+    const diff_after = try runGitChecked(allocator, std.testing.io, repo, &.{ "diff", "main", "feature" });
+    try std.testing.expectEqualStrings(diff_before.stdout, diff_after.stdout);
+    try std.testing.expectEqualStrings(trunk_sha, try revParse(allocator, std.testing.io, repo, "main"));
+    try std.testing.expectEqualStrings("feature", try currentBranch(allocator, repo));
 }
 
 test "squash: on trunk errors with not on a stack branch" {
