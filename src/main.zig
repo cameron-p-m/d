@@ -21,9 +21,10 @@ const help: []const u8 =
     \\  tclone list        list all temp working dirs (paths)
     \\  create -am <message>   create a stacked branch and commit all changes
     \\  squash           squash current branch commits into one and restack children
-    \\  submit           push current branch to origin (hooks skipped, lease-protected force)
+    \\  submit           push current branch, open its pr, and register the stack
     \\  sync             fetch + fast-forward trunk and restack all stack branches
     \\  continue         resume a sync restack after resolving conflicts
+    \\  abort            abort a sync restack in progress
     \\options:
     \\  -v      verbose output
     \\
@@ -72,6 +73,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, argv[1], "continue")) {
         return sync.runContinue(allocator, io) catch exitWithFailure(io, allocator, argv, span);
+    }
+    if (std.mem.eql(u8, argv[1], "abort")) {
+        return sync.runAbort(allocator, io) catch exitWithFailure(io, allocator, argv, span);
     }
     // Internal: the ref-lookup daemon that sync spawns on demand.
     if (std.mem.eql(u8, argv[1], "_daemon")) {
@@ -505,6 +509,7 @@ test "buildTcloneDeleteCmd builds rm command relative under tmp" {
 }
 
 test {
+    _ = @import("api.zig");
     _ = @import("daemon.zig");
     _ = @import("github.zig");
     _ = @import("refsession.zig");

@@ -13,6 +13,10 @@ pub fn runContinue(allocator: std.mem.Allocator, io: std.Io) !void {
     return continueSync(allocator, io, null);
 }
 
+pub fn runAbort(allocator: std.mem.Allocator, io: std.Io) !void {
+    return abortSync(allocator, io, null);
+}
+
 const journal_file_name = "d-sync-journal";
 const max_journal_bytes = 1024 * 1024;
 
@@ -178,7 +182,7 @@ fn rebaseInProgress(allocator: std.mem.Allocator, io: std.Io, git_dir: []const u
 }
 
 fn printConflictHint(branch: []const u8) void {
-    std.debug.print("conflict restacking {s}: fix conflicts, stage them with git add, then run d continue\n", .{branch});
+    std.debug.print("conflict restacking {s}: fix conflicts, stage them with git add, then run d continue; or run d abort\n", .{branch});
 }
 
 pub fn sync(allocator: std.mem.Allocator, io: std.Io, environ: std.process.Environ, cwd: ?[]const u8) !void {
@@ -189,7 +193,7 @@ pub fn syncMode(allocator: std.mem.Allocator, io: std.Io, environ: std.process.E
     const git_dir = try resolveGitDir(allocator, io, cwd);
 
     if (try journalExists(allocator, io, git_dir) or try rebaseInProgress(allocator, io, git_dir)) {
-        std.debug.print("error: a sync is in progress; resolve conflicts and run `d continue`\n", .{});
+        std.debug.print("error: a sync is in progress; resolve conflicts and run `d continue`, or run `d abort`\n", .{});
         return error.SyncInProgress;
     }
 
@@ -336,7 +340,11 @@ pub fn sshFetchConfig(allocator: std.mem.Allocator, io: std.Io, environ: std.pro
     _ = std.Io.Dir.cwd().createDirPathStatus(io, d_dir, .fromMode(0o755)) catch return null;
     _ = std.Io.Dir.cwd().createDirPathStatus(io, socket_dir, .fromMode(0o700)) catch return null;
 
+    // SendEnv makes any master created through this config forward
+    // GIT_PROTOCOL for later sessions; a master that lacks it silently
+    // downgrades every muxed git session to protocol v0.
     return try std.fmt.allocPrint(allocator, "core.sshCommand=ssh " ++
+        "-oSendEnv=GIT_PROTOCOL " ++
         "-oControlMaster=auto -oControlPath={s}/%C -oControlPersist=8h " ++
         "-oServerAliveInterval=15 -oServerAliveCountMax=2 " ++
         "-oConnectTimeout=5 -oBatchMode=yes", .{socket_dir});
@@ -348,19 +356,17 @@ fn updateTrunk(allocator: std.mem.Allocator, io: std.Io, environ: std.process.En
     const origin = try stack.runGit(allocator, io, cwd, &.{ "remote", "get-url", "origin" });
     if (origin.exit_code == 0) {
         const origin_url = std.mem.trimEnd(u8, origin.stdout, "\n");
-        // Cheapest source of "did the trunk move" wins: the daemon's warm
-        // upload-pack session (~1 network round trip), else one HTTPS API
-        // request when a gh token exists (~3), else nothing. An unchanged
-        // trunk then needs no fetch at all. Moved or all-failed -> real
-        // fetch (the objects are needed anyway, and FETCH_HEAD stays
-        // authoritative).
-        const api_sha: ?[]const u8 = blk: {
+        // The daemon's warm upload-pack session answers "did the trunk
+        // move" in ~1 network round trip; an unchanged trunk then needs no
+        // fetch at all. Moved or failed (daemon cold, non-github remote)
+        // -> real fetch (the objects are needed anyway, and FETCH_HEAD
+        // stays authoritative).
+        const daemon_sha: ?[]const u8 = blk: {
             const repo = github.parseRemote(origin_url) orelse break :blk null;
             const owner_repo = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ repo.owner, repo.name });
-            if (daemon.queryBranchSha(allocator, io, environ, owner_repo, trunk)) |sha| break :blk sha;
-            break :blk github.remoteBranchSha(allocator, io, environ, origin_url, trunk);
+            break :blk daemon.queryBranchSha(allocator, io, environ, owner_repo, trunk);
         };
-        if (api_sha == null or !std.mem.eql(u8, api_sha.?, local_tip)) {
+        if (daemon_sha == null or !std.mem.eql(u8, daemon_sha.?, local_tip)) {
             if (try sshFetchConfig(allocator, io, environ, cwd, origin_url)) |ssh_config| {
                 _ = try gitChecked(allocator, io, cwd, &.{ "-c", ssh_config, "fetch", "origin", trunk });
             } else {
@@ -654,6 +660,25 @@ pub fn continueSync(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) 
     if (target.branches.len != 0 and !std.mem.eql(u8, journal.tailTop, target.branches[target.branches.len - 1].branch)) {
         try output.print(io, "note: branches above {s} were not restacked; run d sync again to finish\n", .{journal.tailTop});
     }
+}
+
+pub fn abortSync(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void {
+    const git_dir = try resolveGitDir(allocator, io, cwd);
+
+    const journal = (try readJournal(allocator, io, git_dir)) orelse {
+        std.debug.print("error: no sync in progress\n", .{});
+        return error.NoSyncInProgress;
+    };
+
+    if (!try rebaseInProgress(allocator, io, git_dir)) {
+        std.debug.print("error: no rebase in progress\n", .{});
+        return error.NoRebaseInProgress;
+    }
+
+    _ = try gitChecked(allocator, io, cwd, &.{ "rebase", "--abort" });
+    try switchBackIfNeeded(allocator, io, cwd, journal.origBranch);
+    try deleteJournal(allocator, io, git_dir);
+    try output.print(io, "sync aborted\n", .{});
 }
 
 fn configureIdentity(allocator: std.mem.Allocator, repo: []const u8) !void {
@@ -1027,6 +1052,36 @@ test "continue: errors when no sync is in progress" {
     const allocator = ctx.arena.allocator();
     const repos = try setupRemoteAndWork(allocator, ctx.root);
     try std.testing.expectError(error.NoSyncInProgress, continueSync(allocator, std.testing.io, repos.work));
+}
+
+test "abort: aborts rebase, restores branch, and removes journal" {
+    var ctx = try TestContext.init();
+    defer ctx.deinit();
+    const allocator = ctx.arena.allocator();
+    const repos = try setupConflictingStack(allocator, &ctx);
+    const work = repos.work;
+    const old_b1 = try revParse(allocator, work, "b1");
+
+    try std.testing.expectError(error.RestackConflict, sync(allocator, std.testing.io, std.testing.environ, work));
+    const git_dir = try gitDirOf(allocator, work);
+    try std.testing.expect(try rebaseInProgress(allocator, std.testing.io, git_dir));
+
+    try abortSync(allocator, std.testing.io, work);
+
+    try std.testing.expect(!try rebaseInProgress(allocator, std.testing.io, git_dir));
+    try std.testing.expect((try readJournal(allocator, std.testing.io, git_dir)) == null);
+    try std.testing.expectEqualStrings("b1", try currentBranch(allocator, work));
+    try std.testing.expectEqualStrings(old_b1, try revParse(allocator, work, "b1"));
+    const status = try gitOut(allocator, std.testing.io, work, &.{ "status", "--porcelain" });
+    try std.testing.expectEqualStrings("", std.mem.trim(u8, status, " \t\r\n"));
+}
+
+test "abort: errors when no sync is in progress" {
+    var ctx = try TestContext.init();
+    defer ctx.deinit();
+    const allocator = ctx.arena.allocator();
+    const repos = try setupRemoteAndWork(allocator, ctx.root);
+    try std.testing.expectError(error.NoSyncInProgress, abortSync(allocator, std.testing.io, repos.work));
 }
 
 test "sync: refuses to run while a sync is in progress" {

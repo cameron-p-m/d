@@ -247,6 +247,7 @@ fn applyStackToJson(allocator: std.mem.Allocator, val: *std.json.Value, st: Stac
             const name = bv.object.get("branch") orelse continue;
             if (name != .string or !std.mem.eql(u8, name.string, b.branch)) continue;
             try bv.object.put(allocator, "base", .{ .string = b.base });
+            if (b.pullRequest) |pr| try applyPullRequestToJson(allocator, &bv.object, pr);
             try rebuilt.append(bv.*);
             reused = true;
             break;
@@ -256,10 +257,30 @@ fn applyStackToJson(allocator: std.mem.Allocator, val: *std.json.Value, st: Stac
     branches_val.* = .{ .array = rebuilt };
 }
 
+/// Merges only the pull request fields we actually know into whatever is
+/// already on disk, so gh-stack's `id`, `merged` and any future fields
+/// survive a write by d.
+fn applyPullRequestToJson(
+    allocator: std.mem.Allocator,
+    branch_obj: *std.json.ObjectMap,
+    pr: PullRequest,
+) !void {
+    var obj: std.json.ObjectMap = switch (branch_obj.get("pullRequest") orelse std.json.Value{ .null = {} }) {
+        .object => |existing| existing,
+        else => .empty,
+    };
+    if (pr.number) |number| try obj.put(allocator, "number", .{ .integer = @intCast(number) });
+    if (pr.id) |id| try obj.put(allocator, "id", .{ .string = id });
+    if (pr.url) |url| try obj.put(allocator, "url", .{ .string = url });
+    if (pr.merged) |merged| try obj.put(allocator, "merged", .{ .bool = merged });
+    try branch_obj.put(allocator, "pullRequest", .{ .object = obj });
+}
+
 fn buildBranchJson(allocator: std.mem.Allocator, b: StackBranch) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     try obj.put(allocator, "branch", .{ .string = b.branch });
     try obj.put(allocator, "base", .{ .string = b.base });
+    if (b.pullRequest) |pr| try applyPullRequestToJson(allocator, &obj, pr);
     return .{ .object = obj };
 }
 
@@ -824,6 +845,57 @@ test "readState tolerates and writeState preserves unknown gh-stack fields" {
     const reread = try readState(allocator, std.testing.io, dir);
     try std.testing.expectEqualStrings("cccc222", reread.stacks[0].branches[0].base);
     try std.testing.expectEqualStrings("cccc222", reread.stacks[0].trunk.head);
+}
+
+test "writeState records a pull request without losing gh-stack fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+
+    const state_path = try std.Io.Dir.path.join(allocator, &.{ dir, state_file_name });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = state_path, .data = rich_state_fixture });
+
+    const state = try readState(allocator, std.testing.io, dir);
+    state.stacks[0].branches[0].pullRequest = .{
+        .number = 12,
+        .url = "https://github.com/acme/web/pull/12",
+    };
+    try writeState(allocator, std.testing.io, dir, state);
+
+    const reread = try readState(allocator, std.testing.io, dir);
+    const pr = reread.stacks[0].branches[0].pullRequest.?;
+    try std.testing.expectEqual(@as(?u64, 12), pr.number);
+    try std.testing.expectEqualStrings("https://github.com/acme/web/pull/12", pr.url.?);
+    // Fields d never sets must survive the merge.
+    try std.testing.expectEqualStrings("PR_kwDOOOAQ", pr.id.?);
+    try std.testing.expect(pr.merged.?);
+
+    const raw = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, state_path, allocator, .limited(max_state_bytes));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "futurePrField") != null);
+}
+
+test "writeState records a pull request on a branch that had none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+
+    const state_path = try std.Io.Dir.path.join(allocator, &.{ dir, state_file_name });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = state_path, .data = example_state_json });
+
+    const state = try readState(allocator, std.testing.io, dir);
+    try std.testing.expectEqual(@as(?PullRequest, null), state.stacks[0].branches[1].pullRequest);
+    state.stacks[0].branches[1].pullRequest = .{ .number = 77 };
+    try writeState(allocator, std.testing.io, dir, state);
+
+    const reread = try readState(allocator, std.testing.io, dir);
+    try std.testing.expectEqual(@as(?u64, 77), reread.stacks[0].branches[1].pullRequest.?.number);
+    try std.testing.expectEqual(@as(?PullRequest, null), reread.stacks[0].branches[0].pullRequest);
 }
 
 test "writeState prunes, reorders, and renames trunk preserving fields" {

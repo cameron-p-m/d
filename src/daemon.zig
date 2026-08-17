@@ -18,9 +18,10 @@ const timing = @import("timing.zig");
 const socket_file_name = "d-daemon.sock";
 const idle_exit_ms = 2 * 60 * 60 * 1000;
 // Generous: the daemon's first answer for a repo includes opening the
-// upstream ssh session (up to ~5s on a cold connection). A healthy daemon
-// always answers; this bounds the damage of a wedged one.
-const client_timeout_ms = 5 * 1000;
+// upstream ssh session (several seconds when the daemon's ControlMaster is
+// also cold). A healthy daemon always answers; this only bounds the damage
+// of a wedged one.
+const client_timeout_ms = 10 * 1000;
 const server_timeout_ms = 15 * 1000;
 
 fn socketPath(allocator: std.mem.Allocator, environ: std.process.Environ) ?[]const u8 {
@@ -199,9 +200,15 @@ const Server = struct {
     version: i128,
     sessions: std.StringHashMapUnmanaged(*refsession.Session) = .empty,
 
+    // The daemon runs its own ControlMaster (socket prefix d-daemon-) rather
+    // than sharing the one sync's fetches use. An OpenSSH master only
+    // forwards env vars permitted by ITS OWN SendEnv config, so a shared
+    // master created by some other tool silently blocks GIT_PROTOCOL and
+    // downgrades every session to protocol v0. A dedicated path guarantees
+    // the master was created by us, with SendEnv=GIT_PROTOCOL.
     fn sshArgv(self: *Server, owner_repo: []const u8) ?[]const []const u8 {
         const home = self.environ.getAlloc(self.allocator, "HOME") catch return null;
-        const control_path = std.fmt.allocPrint(self.allocator, "-oControlPath={s}/.d/sockets/%C", .{home}) catch return null;
+        const control_path = std.fmt.allocPrint(self.allocator, "-oControlPath={s}/.d/sockets/d-daemon-%C", .{home}) catch return null;
         const remote_command = std.fmt.allocPrint(self.allocator, "git-upload-pack '{s}.git'", .{owner_repo}) catch return null;
         const argv = self.allocator.dupe([]const u8, &.{
             "env",                     "GIT_PROTOCOL=version=2",
@@ -213,6 +220,15 @@ const Server = struct {
             remote_command,
         }) catch return null;
         return argv;
+    }
+
+    /// Establishing the daemon's ControlMaster costs several seconds; pay it
+    /// once at startup so the first real query only pays session setup. The
+    /// remote command targets a nonexistent repo and fails immediately, but
+    /// the master it rode in on persists (ControlPersist).
+    fn prewarmMaster(self: *Server) void {
+        const argv = self.sshArgv("d-daemon-prewarm/d-daemon-prewarm") orelse return;
+        _ = std.process.run(self.allocator, self.io, .{ .argv = argv }) catch return;
     }
 
     fn openSession(self: *Server, owner_repo: []const u8) ?*refsession.Session {
@@ -296,6 +312,9 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, environ: std.process.
         .environ = environ,
         .version = exeVersion(allocator, io),
     };
+    // Clients arriving during the prewarm queue in the listen backlog and
+    // are answered as soon as the loop starts.
+    server.prewarmMaster();
 
     while (true) {
         if (!waitReadable(listener.socket.handle, idle_exit_ms)) break;
