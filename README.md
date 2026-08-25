@@ -12,10 +12,10 @@ commands:
   open pr          open pr on github
   tclone [-name <name>]  create a temp working clone (optional name for branch/dir)
   tclone list        list all temp working dirs (paths)
-  create -am <message>   create a stacked branch and commit all changes
+  create [-a] -m <message>   create a stacked branch and commit all changes
   squash           squash current branch commits into one and restack children
   submit           push current branch, open its pr, and register the stack
-  sync             fetch + fast-forward trunk and restack all stack branches
+  sync             fetch + fast-forward trunk; on a stack branch also restacks the stack
   continue         resume a sync restack after resolving conflicts
   abort            abort a sync restack in progress
 options:

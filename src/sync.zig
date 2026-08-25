@@ -237,34 +237,11 @@ pub fn syncMode(allocator: std.mem.Allocator, io: std.Io, environ: std.process.E
         return;
     }
 
-    var trunk_stack_count: usize = 0;
-    for (state.stacks) |st| {
-        if (std.mem.eql(u8, st.trunk.branch, orig_branch)) trunk_stack_count += 1;
-    }
-    if (trunk_stack_count > 1) {
-        std.debug.print("error: {s} is the trunk of {d} stacks; check out a branch in the stack you want to sync\n", .{ orig_branch, trunk_stack_count });
-        return error.AmbiguousStack;
-    }
-    if (trunk_stack_count == 1) {
-        for (state.stacks, 0..) |st, i| {
-            if (!std.mem.eql(u8, st.trunk.branch, orig_branch)) continue;
-            const effective = syncStack(allocator, io, environ, cwd, git_dir, state, i, orig_branch, prompt) catch |err| switch (err) {
-                error.StateOutOfSync, error.ConflictBelowMerged, error.BranchChangedDuringSync, error.UnexpectedReplayOutput => {
-                    try switchBackIfNeeded(allocator, io, cwd, orig_branch);
-                    try stack.writeState(allocator, io, git_dir, state);
-                    return err;
-                },
-                else => return err,
-            };
-            try stack.writeState(allocator, io, git_dir, state);
-            try switchBackIfNeeded(allocator, io, cwd, effective);
-            return;
-        }
-    }
-
     // Current branch is not in any recorded stack: update the trunk and, if
     // we are on a non-trunk branch, rebase it onto the updated trunk as an
-    // implicit single-branch stack. The state file is not touched.
+    // implicit single-branch stack. On the trunk itself this is the whole
+    // job — a trunk can carry any number of stacks, so restacking one needs
+    // a branch inside it checked out. The state file is not touched.
     const trunk = try detectTrunk(allocator, io, cwd, state);
     const update = try updateTrunk(allocator, io, environ, cwd, trunk);
     if (std.mem.eql(u8, orig_branch, trunk)) return;
@@ -838,7 +815,6 @@ test "sync: remote trunk advanced restacks two branches" {
     try createStackBranch(allocator, work, "b1", "b1.txt", "one\n");
     const b1_tip = try revParse(allocator, work, "b1");
     try createStackBranch(allocator, work, "b2", "b2.txt", "two\n");
-    _ = try gitChecked(allocator, std.testing.io, work, &.{ "switch", "main" });
 
     const remote_tip = try advanceRemoteMain(allocator, ctx.root, repos.remote, "remote.txt", "remote\n");
     try writeTestState(allocator, work, old_main, &.{
@@ -861,7 +837,7 @@ test "sync: remote trunk advanced restacks two branches" {
     try std.testing.expectEqualStrings(remote_tip, state.stacks[0].branches[0].base);
     const new_b1_tip = try revParse(allocator, work, "b1");
     try std.testing.expectEqualStrings(new_b1_tip, state.stacks[0].branches[1].base);
-    try std.testing.expectEqualStrings("main", try currentBranch(allocator, work));
+    try std.testing.expectEqualStrings("b2", try currentBranch(allocator, work));
     try expectNoLock(allocator, work);
 }
 
@@ -1236,7 +1212,7 @@ test "sync: only the stack containing the current branch is restacked" {
     try std.testing.expectEqualStrings(remote_tip, state.stacks[1].branches[0].base);
 }
 
-test "sync: trunk of multiple stacks errors as ambiguous" {
+test "sync: on the trunk only the trunk is fast-forwarded" {
     var ctx = try TestContext.init();
     defer ctx.deinit();
     const allocator = ctx.arena.allocator();
@@ -1244,13 +1220,37 @@ test "sync: trunk of multiple stacks errors as ambiguous" {
     const work = repos.work;
 
     const old_main = try revParse(allocator, work, "main");
+    try createStackBranch(allocator, work, "s1", "s1.txt", "one\n");
+    const s1_tip = try revParse(allocator, work, "s1");
+    _ = try gitChecked(allocator, std.testing.io, work, &.{ "switch", "main" });
+    try createStackBranch(allocator, work, "t1", "t1.txt", "two\n");
+    const t1_tip = try revParse(allocator, work, "t1");
+    _ = try gitChecked(allocator, std.testing.io, work, &.{ "switch", "main" });
+
+    const remote_tip = try advanceRemoteMain(allocator, ctx.root, repos.remote, "remote.txt", "remote\n");
+
+    // Two stacks share main as their trunk: neither is restacked, and the
+    // count of them must not change the outcome.
     const git_dir = try gitDirOf(allocator, work);
     const stacks = try allocator.alloc(stack.Stack, 2);
-    stacks[0] = .{ .trunk = .{ .branch = "main", .head = old_main }, .branches = try allocator.alloc(stack.StackBranch, 0) };
-    stacks[1] = .{ .trunk = .{ .branch = "main", .head = old_main }, .branches = try allocator.alloc(stack.StackBranch, 0) };
+    var s1_branches = try allocator.alloc(stack.StackBranch, 1);
+    s1_branches[0] = .{ .branch = "s1", .base = old_main };
+    var t1_branches = try allocator.alloc(stack.StackBranch, 1);
+    t1_branches[0] = .{ .branch = "t1", .base = old_main };
+    stacks[0] = .{ .trunk = .{ .branch = "main", .head = old_main }, .branches = s1_branches };
+    stacks[1] = .{ .trunk = .{ .branch = "main", .head = old_main }, .branches = t1_branches };
     try stack.writeState(allocator, std.testing.io, git_dir, .{ .schemaVersion = 1, .repository = "", .stacks = stacks });
 
-    try std.testing.expectError(error.AmbiguousStack, sync(allocator, std.testing.io, std.testing.environ, work));
+    try sync(allocator, std.testing.io, std.testing.environ, work);
+
+    try std.testing.expectEqualStrings(remote_tip, try revParse(allocator, work, "main"));
+    try std.testing.expectEqualStrings(s1_tip, try revParse(allocator, work, "s1"));
+    try std.testing.expectEqualStrings(t1_tip, try revParse(allocator, work, "t1"));
+    try std.testing.expectEqualStrings("main", try currentBranch(allocator, work));
+
+    const state = try readTestState(allocator, work);
+    try std.testing.expectEqualStrings(old_main, state.stacks[0].branches[0].base);
+    try std.testing.expectEqualStrings(old_main, state.stacks[1].branches[0].base);
 }
 
 test "sync: merged branch prompts yes and is deleted, child restacks onto trunk" {
@@ -1632,7 +1632,6 @@ test "sync: zero checkouts on clean restack" {
     try createStackBranch(allocator, work, "b1", "b1.txt", "one\n");
     const b1_tip = try revParse(allocator, work, "b1");
     try createStackBranch(allocator, work, "b2", "b2.txt", "two\n");
-    _ = try gitChecked(allocator, std.testing.io, work, &.{ "switch", "main" });
 
     const remote_tip = try advanceRemoteMain(allocator, ctx.root, repos.remote, "remote.txt", "remote\n");
     try writeTestState(allocator, work, old_main, &.{
@@ -1645,7 +1644,7 @@ test "sync: zero checkouts on clean restack" {
     const checkouts_after = try countCheckoutReflogEntries(allocator, work);
 
     try std.testing.expectEqual(checkouts_before, checkouts_after);
-    try std.testing.expectEqualStrings("main", try currentBranch(allocator, work));
+    try std.testing.expectEqualStrings("b2", try currentBranch(allocator, work));
     try std.testing.expectEqualStrings(remote_tip, try revParse(allocator, work, "main"));
     try std.testing.expectEqualStrings("1", try countCommits(allocator, work, "main..b1"));
     try std.testing.expectEqualStrings("1", try countCommits(allocator, work, "b1..b2"));
@@ -1709,7 +1708,7 @@ test "sync: heals amended mid-stack branch via per-branch replay" {
     _ = try gitChecked(allocator, std.testing.io, work, &.{ "switch", "b1" });
     try writeFileIn(allocator, work, "b1b.txt", "more\n");
     try commitAll(allocator, work, "b1 follow-up");
-    _ = try gitChecked(allocator, std.testing.io, work, &.{ "switch", "main" });
+    _ = try gitChecked(allocator, std.testing.io, work, &.{ "switch", "b3" });
 
     const remote_tip = try advanceRemoteMain(allocator, ctx.root, repos.remote, "remote.txt", "remote\n");
     try writeTestState(allocator, work, old_main, &.{
@@ -1723,7 +1722,7 @@ test "sync: heals amended mid-stack branch via per-branch replay" {
     const checkouts_after = try countCheckoutReflogEntries(allocator, work);
 
     try std.testing.expectEqual(checkouts_before, checkouts_after);
-    try std.testing.expectEqualStrings("main", try currentBranch(allocator, work));
+    try std.testing.expectEqualStrings("b3", try currentBranch(allocator, work));
     try std.testing.expectEqualStrings(remote_tip, try revParse(allocator, work, "main"));
     try std.testing.expectEqualStrings("2", try countCommits(allocator, work, "main..b1"));
     try std.testing.expectEqualStrings("1", try countCommits(allocator, work, "b1..b2"));

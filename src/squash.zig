@@ -80,32 +80,37 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
         parent: []const u8,
         children: []const stack.StackBranch,
         check_restacked: bool,
+        trunk: ?[]const u8,
     };
 
     const squash_ctx: SquashCtx = if (target_stack) |target| .{
         .parent = if (branch_index == 0) target.trunk.branch else target.branches[branch_index - 1].branch,
         .children = target.branches[branch_index + 1 ..],
         .check_restacked = true,
+        .trunk = target.trunk.branch,
     } else blk: {
-        const parent: []const u8 = parent: {
-            if (try stack.defaultBranch(allocator, io, cwd)) |trunk| {
-                if (std.mem.eql(u8, current_branch, trunk)) {
-                    std.debug.print("error: not on a stack branch\n", .{});
-                    return error.NotOnStackBranch;
-                }
-                break :parent trunk;
-            }
-            const upstream = try stack.runGit(allocator, io, cwd, &.{ "rev-parse", "--abbrev-ref", "@{upstream}" });
-            if (upstream.exit_code != 0) {
+        if (try stack.defaultBranch(allocator, io, cwd)) |trunk| {
+            if (std.mem.eql(u8, current_branch, trunk)) {
                 std.debug.print("error: not on a stack branch\n", .{});
                 return error.NotOnStackBranch;
             }
-            break :parent std.mem.trimEnd(u8, upstream.stdout, "\n");
-        };
+            break :blk .{
+                .parent = trunk,
+                .children = &.{},
+                .check_restacked = false,
+                .trunk = trunk,
+            };
+        }
+        const upstream = try stack.runGit(allocator, io, cwd, &.{ "rev-parse", "--abbrev-ref", "@{upstream}" });
+        if (upstream.exit_code != 0) {
+            std.debug.print("error: not on a stack branch\n", .{});
+            return error.NotOnStackBranch;
+        }
         break :blk .{
-            .parent = parent,
+            .parent = std.mem.trimEnd(u8, upstream.stdout, "\n"),
             .children = &.{},
             .check_restacked = false,
+            .trunk = null,
         };
     };
     const parent = squash_ctx.parent;
@@ -117,15 +122,22 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
     const old_tip = tips_lines.next() orelse return error.GitCommandFailed;
     const parent_tip = tips_lines.next() orelse return error.GitCommandFailed;
 
-    const merge_base_result = try runGitChecked(allocator, io, cwd, &.{ "merge-base", "HEAD", parent_tip });
-    const base = std.mem.trimEnd(u8, merge_base_result.stdout, "\n");
-    if (check_restacked and !std.mem.eql(u8, base, parent_tip)) {
-        std.debug.print("error: branch is not restacked on its parent; run sync first\n", .{});
-        return error.NotRestacked;
+    // The branch's own commits: reachable from HEAD but not from the parent
+    // or the remote trunk. Cutting at merge-base(HEAD, parent) instead is
+    // unsafe: a stale local trunk is still an ancestor of a branch that was
+    // rebased onto a newer origin/<trunk>, so a range cut there would sweep
+    // every upstream commit in between into the squash.
+    var list_argv: std.ArrayList([]const u8) = .empty;
+    const not_parent_tip = try std.fmt.allocPrint(allocator, "^{s}", .{parent_tip});
+    try list_argv.appendSlice(allocator, &.{ "rev-list", "--reverse", "HEAD", not_parent_tip });
+    if (squash_ctx.trunk) |trunk| {
+        const remote_trunk = try std.fmt.allocPrint(allocator, "refs/remotes/origin/{s}", .{trunk});
+        const remote_trunk_exists = try stack.runGit(allocator, io, cwd, &.{ "rev-parse", "--verify", "--quiet", remote_trunk });
+        if (remote_trunk_exists.exit_code == 0) {
+            try list_argv.append(allocator, try std.fmt.allocPrint(allocator, "^{s}", .{remote_trunk}));
+        }
     }
-
-    const range = try std.fmt.allocPrint(allocator, "{s}..HEAD", .{base});
-    const list_result = try runGitChecked(allocator, io, cwd, &.{ "rev-list", "--reverse", range });
+    const list_result = try runGitChecked(allocator, io, cwd, list_argv.items);
     var list_lines = std.mem.tokenizeScalar(u8, list_result.stdout, '\n');
     const oldest_sha = list_lines.next() orelse {
         std.debug.print("error: no commits to squash\n", .{});
@@ -133,6 +145,15 @@ pub fn squash(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8) !void 
     };
     var commit_count: usize = 1;
     while (list_lines.next()) |_| commit_count += 1;
+
+    // The squashed commit belongs where the branch actually forks off its
+    // upstream: the parent of its oldest own commit.
+    const base_arg = try std.fmt.allocPrint(allocator, "{s}^", .{oldest_sha});
+    const base = try revParse(allocator, io, cwd, base_arg);
+    if (check_restacked and !std.mem.eql(u8, base, parent_tip)) {
+        std.debug.print("error: branch is not restacked on its parent; run sync first\n", .{});
+        return error.NotRestacked;
+    }
     if (commit_count == 1) {
         try output.write(io, "already a single commit\n");
         return;
@@ -215,6 +236,34 @@ fn commitFile(allocator: std.mem.Allocator, repo: []const u8, name: []const u8, 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
     _ = try runGitChecked(allocator, io, repo, &.{ "add", "--all" });
     _ = try runGitChecked(allocator, io, repo, &.{ "commit", "-m", message });
+}
+
+fn setupRemoteRepo(allocator: std.mem.Allocator, root: []const u8) ![]const u8 {
+    const io = std.testing.io;
+    const remote = try std.Io.Dir.path.join(allocator, &.{ root, "remote.git" });
+    const repo = try std.Io.Dir.path.join(allocator, &.{ root, "work" });
+    _ = try runGitChecked(allocator, io, root, &.{ "init", "--bare", "-b", "main", remote });
+    _ = try runGitChecked(allocator, io, root, &.{ "clone", remote, repo });
+    _ = try runGitChecked(allocator, io, repo, &.{ "config", "user.email", "test@example.com" });
+    _ = try runGitChecked(allocator, io, repo, &.{ "config", "user.name", "Test" });
+    _ = try runGitChecked(allocator, io, repo, &.{ "config", "commit.gpgsign", "false" });
+    try commitFile(allocator, repo, "README.md", "init\n", "initial");
+    _ = try runGitChecked(allocator, io, repo, &.{ "push", "-u", "origin", "main" });
+    _ = try runGitChecked(allocator, io, repo, &.{ "remote", "set-head", "origin", "main" });
+    return repo;
+}
+
+/// Pushes new commits to origin/main from a detached HEAD and fetches, so
+/// origin/main moves while the local main ref stays behind.
+fn advanceOriginMainAndFetch(allocator: std.mem.Allocator, repo: []const u8) !void {
+    const io = std.testing.io;
+    const prev = try currentBranch(allocator, repo);
+    _ = try runGitChecked(allocator, io, repo, &.{ "switch", "--detach", "main" });
+    try commitFile(allocator, repo, "upstream1.txt", "one\n", "upstream one");
+    try commitFile(allocator, repo, "upstream2.txt", "two\n", "upstream two");
+    _ = try runGitChecked(allocator, io, repo, &.{ "push", "origin", "HEAD:main" });
+    _ = try runGitChecked(allocator, io, repo, &.{ "switch", prev });
+    _ = try runGitChecked(allocator, io, repo, &.{ "fetch", "origin" });
 }
 
 fn currentBranch(allocator: std.mem.Allocator, repo: []const u8) ![]const u8 {
@@ -392,16 +441,7 @@ test "squash: non-stack feature branch squashes against default branch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    const remote = try std.Io.Dir.path.join(allocator, &.{ root, "remote.git" });
-    const repo = try std.Io.Dir.path.join(allocator, &.{ root, "work" });
-    _ = try runGitChecked(allocator, std.testing.io, root, &.{ "init", "--bare", "-b", "main", remote });
-    _ = try runGitChecked(allocator, std.testing.io, root, &.{ "clone", remote, repo });
-    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "config", "user.email", "test@example.com" });
-    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "config", "user.name", "Test" });
-    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "config", "commit.gpgsign", "false" });
-    try commitFile(allocator, repo, "README.md", "init\n", "initial");
-    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "push", "-u", "origin", "main" });
-    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "remote", "set-head", "origin", "main" });
+    const repo = try setupRemoteRepo(allocator, root);
 
     _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "switch", "-c", "feature" });
     const first_message = "feature first\n\nwith body";
@@ -418,6 +458,67 @@ test "squash: non-stack feature branch squashes against default branch" {
     try std.testing.expectEqualStrings(diff_before.stdout, diff_after.stdout);
     try std.testing.expectEqualStrings(trunk_sha, try revParse(allocator, std.testing.io, repo, "main"));
     try std.testing.expectEqualStrings("feature", try currentBranch(allocator, repo));
+}
+
+test "squash: branch rebased onto newer origin/main squashes only its own commits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    const repo = try setupRemoteRepo(allocator, root);
+    const stale_main = try revParse(allocator, std.testing.io, repo, "main");
+
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "switch", "-c", "feature" });
+    const first_message = "feature first\n\nwith body";
+    try commitFile(allocator, repo, "f1.txt", "one\n", first_message);
+    try commitFile(allocator, repo, "f2.txt", "two\n", "feature second");
+
+    // origin/main moves while the local main ref stays behind, then the
+    // branch is rebased onto the newer origin/main: the shape that once made
+    // squash sweep every upstream commit between the two into the branch.
+    try advanceOriginMainAndFetch(allocator, repo);
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "rebase", "origin/main" });
+    const diff_before = try runGitChecked(allocator, std.testing.io, repo, &.{ "diff", "origin/main", "feature" });
+
+    try squash(allocator, std.testing.io, repo);
+
+    try std.testing.expectEqual(@as(usize, 1), try commitCountBetween(allocator, repo, "origin/main", "feature"));
+    try std.testing.expectEqualStrings(first_message, try fullMessage(allocator, repo, "feature"));
+    const diff_after = try runGitChecked(allocator, std.testing.io, repo, &.{ "diff", "origin/main", "feature" });
+    try std.testing.expectEqualStrings(diff_before.stdout, diff_after.stdout);
+    // The squashed commit sits on origin/main, not on the stale local main.
+    const origin_main = try revParse(allocator, std.testing.io, repo, "origin/main");
+    try std.testing.expectEqualStrings(origin_main, try revParse(allocator, std.testing.io, repo, "feature^"));
+    try std.testing.expectEqualStrings(stale_main, try revParse(allocator, std.testing.io, repo, "main"));
+}
+
+test "squash: tracked branch based beyond stale trunk errors instead of squashing upstream" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    const repo = try setupRemoteRepo(allocator, root);
+    const stale_main = try revParse(allocator, std.testing.io, repo, "main");
+
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "switch", "-c", "b1" });
+    try commitFile(allocator, repo, "f1.txt", "one\n", "b1 first");
+    try commitFile(allocator, repo, "f2.txt", "two\n", "b1 second");
+    try writeTestState(allocator, repo, stale_main, &.{
+        .{ .branch = "b1", .base = stale_main },
+    });
+
+    try advanceOriginMainAndFetch(allocator, repo);
+    _ = try runGitChecked(allocator, std.testing.io, repo, &.{ "rebase", "origin/main" });
+    const tip_before = try revParse(allocator, std.testing.io, repo, "b1");
+
+    try std.testing.expectError(error.NotRestacked, squash(allocator, std.testing.io, repo));
+
+    try std.testing.expectEqualStrings(tip_before, try revParse(allocator, std.testing.io, repo, "b1"));
+    try std.testing.expectEqualStrings(stale_main, try revParse(allocator, std.testing.io, repo, "main"));
 }
 
 test "squash: on trunk errors with not on a stack branch" {

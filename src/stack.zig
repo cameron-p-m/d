@@ -436,13 +436,83 @@ pub fn create(allocator: std.mem.Allocator, io: std.Io, cwd: ?[]const u8, messag
     return branch_name;
 }
 
-pub fn runCreate(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len != 2 or !std.mem.eql(u8, args[0], "-am")) {
-        std.debug.print("usage: d create -am <message>\n", .{});
-        return error.InvalidArgs;
+/// The message from git-commit style flags: -m, -am, -m<message>,
+/// --message <message> and --message=<message> all work. -a is accepted and
+/// ignored because create always stages the whole worktree.
+pub fn parseCreateMessage(args: []const [:0]const u8) error{InvalidArgs}![]const u8 {
+    var message: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.startsWith(u8, arg, "--message=")) {
+            message = arg["--message=".len..];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--message")) {
+            i += 1;
+            if (i == args.len) return error.InvalidArgs;
+            message = args[i];
+            continue;
+        }
+        if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return error.InvalidArgs;
+        var j: usize = 1;
+        while (j < arg.len) : (j += 1) {
+            switch (arg[j]) {
+                'a' => {},
+                'm' => {
+                    if (j + 1 < arg.len) {
+                        message = arg[j + 1 ..];
+                        break;
+                    }
+                    i += 1;
+                    if (i == args.len) return error.InvalidArgs;
+                    message = args[i];
+                },
+                else => return error.InvalidArgs,
+            }
+        }
     }
-    const branch_name = try create(allocator, io, null, args[1]);
+    return message orelse error.InvalidArgs;
+}
+
+pub fn runCreate(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
+    const message = parseCreateMessage(args) catch {
+        std.debug.print("usage: d create [-a] -m <message>\n", .{});
+        return error.InvalidArgs;
+    };
+    const branch_name = try create(allocator, io, null, message);
     try output.print(io, "{s}\n", .{branch_name});
+}
+
+test "parseCreateMessage accepts git commit message flag forms" {
+    const cases = [_][]const [:0]const u8{
+        &.{ "-m", "hello world" },
+        &.{ "-am", "hello world" },
+        &.{ "-a", "-m", "hello world" },
+        &.{"-mhello world"},
+        &.{"-amhello world"},
+        &.{ "--message", "hello world" },
+        &.{"--message=hello world"},
+    };
+    for (cases) |args| {
+        try std.testing.expectEqualStrings("hello world", try parseCreateMessage(args));
+    }
+}
+
+test "parseCreateMessage rejects missing or unknown flags" {
+    const cases = [_][]const [:0]const u8{
+        &.{},
+        &.{"hello world"},
+        &.{"-a"},
+        &.{"-m"},
+        &.{ "-am", "hello", "world" },
+        &.{"--message"},
+        &.{ "-m", "hello", "-x" },
+        &.{ "--amend", "-m", "hello" },
+    };
+    for (cases) |args| {
+        try std.testing.expectError(error.InvalidArgs, parseCreateMessage(args));
+    }
 }
 
 test "slugify basic" {
